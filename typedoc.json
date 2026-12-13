@@ -1,0 +1,14 @@
+{
+  "entryPoints": ["src/index.ts", "src/binary.ts", "src/raw/index.ts"],
+  "out": "docs/api",
+  "tsconfig": "tsconfig.json",
+  "readme": "README.md",
+  "includeVersion": true,
+  "excludePrivate": true,
+  "excludeInternal": true,
+  "externalSymbolLinkMappings": {
+    "node-ctypes": {
+      "*": "https://github.com/dmazzella/node-ctypes"
+    }
+  }
+}

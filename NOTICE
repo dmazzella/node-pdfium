@@ -1,0 +1,11 @@
+@node-ctypes/pdfium
+Copyright (c) 2026 Damiano Mazzella
+
+This package generates low-level FFI bindings from the public C API headers of
+Google PDFium (https://pdfium.googlesource.com/pdfium/), which are licensed
+under the BSD-3-Clause / Apache-2.0 licenses.
+
+Prebuilt PDFium shared libraries downloaded by the optional binary helper
+(`@node-ctypes/pdfium/binary` / `pdfium-download`) are distributed by the
+pdfium-binaries project (https://github.com/bblanchon/pdfium-binaries) under
+the Apache-2.0 license.

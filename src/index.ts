@@ -1,0 +1,46 @@
+export { PdfiumLibrary } from "./library.ts";
+export { PdfDocument } from "./document.ts";
+export { PdfPage } from "./page.ts";
+export { PdfTextPage } from "./text-page.ts";
+export { PdfBitmap, type PdfBitmapFormat } from "./bitmap.ts";
+export { AsyncPdfium, AsyncPdfDocument, type AsyncPdfiumOptions } from "./async.ts";
+export { OwnedHandle } from "./lifetime.ts";
+export { PdfiumError, PDFIUM_ERROR_NAMES } from "./errors.ts";
+export { encodePng, type EncodePngOptions } from "./png.ts";
+export {
+  DEFAULT_PDFIUM_BUILD,
+  PDFIUM_ENV_VAR,
+  ensurePdfiumBinary,
+  getDefaultCacheDir,
+  getPdfiumDownloadUrl,
+  getPdfiumTarget,
+  resolvePdfiumLibraryPath,
+  type DownloadPdfiumOptions,
+  type DownloadPdfiumResult,
+  type PdfiumTarget,
+  type ResolveBinaryOptions,
+  type SupportedArch,
+  type SupportedPlatform,
+} from "./binary.ts";
+export type {
+  OpenDocumentOptions,
+  PdfAnnotationInfo,
+  PdfAttachment,
+  PdfBookmark,
+  PdfFlattenResult,
+  PdfFontInfo,
+  PdfLink,
+  PdfMatrix,
+  PdfMetadata,
+  PdfPoint,
+  PdfRect,
+  PdfRotation,
+  PdfSignatureInfo,
+  PdfSize,
+  PdfTextSearchMatch,
+  PdfTextSearchOptions,
+  PdfiumInitOptions,
+  RenderPageOptions,
+  SaveDocumentOptions,
+} from "./types.ts";
+export * as raw from "./raw/index.ts";

@@ -1,0 +1,81 @@
+{
+  "name": "@node-ctypes/pdfium",
+  "version": "0.1.0",
+  "description": "Typed, memory-safe PDFium bindings and dedicated-thread Executor API for Node.js powered by node-ctypes and @node-ctypes/ctypesgen",
+  "author": "Damiano Mazzella",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dmazzella/node-pdfium.git"
+  },
+  "homepage": "https://github.com/dmazzella/node-pdfium#readme",
+  "bugs": {
+    "url": "https://github.com/dmazzella/node-pdfium/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "pdfium-download": "./bin/pdfium-download.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./raw": {
+      "types": "./dist/raw/index.d.ts",
+      "import": "./dist/raw/index.js"
+    },
+    "./binary": {
+      "types": "./dist/binary.d.ts",
+      "import": "./dist/binary.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "guides",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "keywords": [
+    "pdfium",
+    "pdf",
+    "pdf-renderer",
+    "pdf-text",
+    "pdf-signatures",
+    "ffi",
+    "ctypes",
+    "node-ctypes",
+    "typescript"
+  ],
+  "scripts": {
+    "clean": "node scripts/clean.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tests/tsconfig.json",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "download:pdfium": "node scripts/download-pdfium.ts",
+    "codegen": "node scripts/generate-bindings.ts",
+    "test": "npm run build && npm run typecheck && node scripts/run-tests.ts tests/unit tests/integration",
+    "test:unit": "node scripts/run-tests.ts tests/unit",
+    "test:integration": "npm run build && node scripts/run-tests.ts tests/integration",
+    "test:mirrored": "npm run build && node scripts/run-tests.ts --mirrored tests/integration",
+    "docs": "typedoc",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "node-ctypes": "^2.18.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typedoc": "^0.28.20",
+    "typescript": "~6.0.3"
+  }
+}

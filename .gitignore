@@ -1,0 +1,7 @@
+node_modules/
+dist/
+docs/
+vendor/
+tests/.tmp/
+.DS_Store
+*.log
