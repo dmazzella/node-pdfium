@@ -73,6 +73,21 @@ describe("AsyncPdfium dedicated-thread Executor integration", { concurrency: 1 }
     assert.equal(widgets[0]!.fieldName, "Signature1");
     assert.equal(Math.round(widgets[0]!.rect.left), 72);
 
+    // Concurrency stress: fire concurrent renders + close() mid-flight (must never UAF/crash)
+    const raceDoc = await pdfium.openDocument(richBytes);
+    const inFlight = [
+      raceDoc.renderPage(0, { dpi: 144 }),
+      raceDoc.renderPage(1, { dpi: 144 }),
+      raceDoc.getPageSignatureWidgets(0),
+      raceDoc.close(),
+    ];
+    const settled = await Promise.allSettled(inFlight);
+    assert.equal(settled[0]!.status, "fulfilled");
+    assert.equal(settled[1]!.status, "fulfilled");
+    assert.equal(settled[2]!.status, "fulfilled");
+    assert.equal(settled[3]!.status, "fulfilled");
+    assert.equal(raceDoc.closed, true);
+
     // Auto-cleanup: closing AsyncPdfium closes any remaining open AsyncPdfDocument cleanly
     const orphanDoc = await pdfium.openDocument(richBytes);
     await pdfium.close();
