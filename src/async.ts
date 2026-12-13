@@ -10,8 +10,11 @@ import {
   threadSafeCallback,
 } from "node-ctypes";
 import {
+  FPDF_ANNOT_WIDGET,
   FPDF_CONSECUTIVE,
   FPDF_FILEWRITE,
+  FPDF_FORMFIELD_SIGNATURE,
+  FPDF_FORMFILLINFO,
   FPDF_INCREMENTAL,
   FPDF_LIBRARY_CONFIG,
   FPDF_MATCHCASE,
@@ -54,6 +57,7 @@ import type {
   PdfMetadata,
   PdfRect,
   PdfSignatureInfo,
+  PdfSignatureWidgetInfo,
   PdfSize,
   PdfTextSearchMatch,
   PdfTextSearchOptions,
@@ -249,6 +253,70 @@ export class AsyncPdfDocument implements AsyncDisposable {
       });
     }
     return sigs;
+  }
+
+  /**
+   * Extract visual signature widget annotations (`/Subtype /Widget`, `/FT /Sig`) on page `index`
+   * on the dedicated `Executor` thread.
+   */
+  async getPageSignatureWidgets(index: number): Promise<PdfSignatureWidgetInfo[]> {
+    this._assertOpen("getPageSignatureWidgets");
+    const widgets: PdfSignatureWidgetInfo[] = [];
+    const page = await this._fn.FPDF_LoadPage(this._handle, index);
+    if (!page) return widgets;
+    try {
+      const count = await this._fn.FPDFPage_GetAnnotCount(page);
+      if (count <= 0) return widgets;
+
+      const formInfo = new FPDF_FORMFILLINFO();
+      formInfo.version = 1;
+      const formHandle = await this._fn.FPDFDOC_InitFormFillEnvironment(
+        this._handle,
+        byref(formInfo),
+      );
+      try {
+        for (let i = 0; i < count; i++) {
+          const annot = await this._fn.FPDFPage_GetAnnot(page, i);
+          if (!annot) continue;
+          try {
+            const subtype = await this._fn.FPDFAnnot_GetSubtype(annot);
+            if (subtype !== FPDF_ANNOT_WIDGET) continue;
+            const fieldType = formHandle
+              ? await this._fn.FPDFAnnot_GetFormFieldType(formHandle, annot)
+              : -1;
+            if (fieldType !== FPDF_FORMFIELD_SIGNATURE) continue;
+
+            const rect = new FS_RECTF();
+            if (!(await this._fn.FPDFAnnot_GetRect(annot, byref(rect)))) continue;
+            const left = Math.min(rect.left, rect.right);
+            const right = Math.max(rect.left, rect.right);
+            const bottom = Math.min(rect.bottom, rect.top);
+            const top = Math.max(rect.bottom, rect.top);
+            if (right - left <= 4 || top - bottom <= 4) continue;
+
+            const fieldName =
+              (await readUtf16Async((buf, len) =>
+                this._fn.FPDFAnnot_GetStringValue(annot, "T", buf, len),
+              )) || "Digital Signature";
+            widgets.push({
+              index: i,
+              fieldName,
+              pageIndex: index,
+              rect: { left, bottom, right, top },
+            });
+          } finally {
+            await this._fn.FPDFPage_CloseAnnot(annot);
+          }
+        }
+      } finally {
+        if (formHandle) {
+          await this._fn.FPDFDOC_ExitFormFillEnvironment(formHandle);
+        }
+      }
+    } finally {
+      await this._fn.FPDF_ClosePage(page);
+    }
+    return widgets;
   }
 
   /**

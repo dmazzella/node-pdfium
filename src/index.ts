@@ -36,6 +36,7 @@ export type {
   PdfRect,
   PdfRotation,
   PdfSignatureInfo,
+  PdfSignatureWidgetInfo,
   PdfSize,
   PdfTextSearchMatch,
   PdfTextSearchOptions,

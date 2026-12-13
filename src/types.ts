@@ -174,6 +174,14 @@ export interface PdfLink {
   readonly destPageIndex: number | null;
 }
 
+/** Extracted visual signature widget annotation on a page (`/Subtype /Widget`, `/FT /Sig`). */
+export interface PdfSignatureWidgetInfo {
+  readonly index: number;
+  readonly fieldName: string;
+  readonly pageIndex: number;
+  readonly rect: PdfRect;
+}
+
 /** Extracted page annotation summary. */
 export interface PdfAnnotationInfo {
   readonly index: number;

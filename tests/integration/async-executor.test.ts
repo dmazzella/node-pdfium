@@ -61,13 +61,17 @@ describe("AsyncPdfium dedicated-thread Executor integration", { concurrency: 1 }
     assert.equal(await reloaded.getPageCount(), 2);
     assert.ok((await reloaded.extractText(1)).includes("PDFium Rocks!"));
 
-    // Async digital signature extraction
+    // Async digital signature extraction & visual signature widget detection
     await using signedDoc = await pdfium.openDocument(createSignedPdfFixture());
     const sigs = await signedDoc.getSignatures();
     assert.equal(sigs.length, 1);
     assert.equal(sigs[0]!.subFilter, "ETSI.CAdES.detached");
     assert.equal(sigs[0]!.reason, "Approved for testing");
     assert.deepEqual(sigs[0]!.byteRange, [0, 120, 260, 80]);
+    const widgets = await signedDoc.getPageSignatureWidgets(0);
+    assert.equal(widgets.length, 1);
+    assert.equal(widgets[0]!.fieldName, "Signature1");
+    assert.equal(Math.round(widgets[0]!.rect.left), 72);
 
     // Auto-cleanup: closing AsyncPdfium closes any remaining open AsyncPdfDocument cleanly
     const orphanDoc = await pdfium.openDocument(richBytes);
