@@ -7,7 +7,6 @@ import {
   c_ulong,
   c_void_p,
   memmove,
-  memoryview_at,
   threadSafeCallback,
 } from "node-ctypes";
 import {
@@ -45,8 +44,9 @@ import { decodeUtf16LeZ, encodeUtf16LeZ } from "./lifetime.ts";
 import {
   buildRenderFlags,
   computeTargetDimensions,
-  extractBitmapPixels,
+  copyNativeBitmapPixels,
   pdfiumBitmapSpec,
+  swapFillColorRB,
 } from "./page.ts";
 import type {
   OpenDocumentOptions,
@@ -275,8 +275,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_CreateEx");
       }
       try {
-        const bg = options.background ?? 0xffffffff;
-        await this._fn.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(bg >>> 0));
+        const rawBg = options.background ?? 0xffffffff;
+        const fillBg = spec.useReverseByteOrder ? swapFillColorRB(rawBg) : rawBg >>> 0;
+        await this._fn.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(fillBg));
 
         if (options.matrix) {
           const m = new FS_MATRIX();
@@ -301,8 +302,7 @@ export class AsyncPdfDocument implements AsyncDisposable {
         if (!bufPtr) {
           throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_GetBuffer");
         }
-        const view = memoryview_at(bufPtr, stride * height, true);
-        return extractBitmapPixels(view, width, height, stride, format, spec.swizzle, spec.channels);
+        return copyNativeBitmapPixels(bufPtr, width, height, stride, format, spec.swizzle, spec.channels);
       } finally {
         await this._fn.FPDFBitmap_Destroy(bmp);
       }

@@ -1,4 +1,4 @@
-import { byref, c_double, c_float, c_int32, memoryview_at } from "node-ctypes";
+import { byref, c_double, c_float, c_int32, memmove } from "node-ctypes";
 import {
   FLATTEN_NOTHINGTODO,
   FLATTEN_SUCCESS,
@@ -162,6 +162,11 @@ export function computeTargetDimensions(
   return { width, height, rotateCode };
 }
 
+export function swapFillColorRB(argb: number): number {
+  const u = argb >>> 0;
+  return (((u & 0xff00ff00) | ((u & 0x00ff0000) >>> 16) | ((u & 0x000000ff) << 16)) >>> 0);
+}
+
 export function pdfiumBitmapSpec(format: PdfBitmapFormat): {
   fpdfFormat: number;
   channels: 1 | 3 | 4;
@@ -170,13 +175,13 @@ export function pdfiumBitmapSpec(format: PdfBitmapFormat): {
 } {
   switch (format) {
     case "RGBA":
-      // Request FPDF_REVERSE_BYTE_ORDER where supported; BGRA->RGBA fallback handled cleanly if needed.
-      // Using BGRA + deterministic swizzle guarantees identical RGBA output across AGG, Skia, and form-fill.
-      return { fpdfFormat: FPDFBitmap_BGRA, channels: 4, useReverseByteOrder: false, swizzle: "bgra2rgba" };
+      // Native C++ RGBA output via FPDF_REVERSE_BYTE_ORDER — zero JS byte swizzling!
+      return { fpdfFormat: FPDFBitmap_BGRA, channels: 4, useReverseByteOrder: true, swizzle: "none" };
     case "BGRA":
       return { fpdfFormat: FPDFBitmap_BGRA, channels: 4, useReverseByteOrder: false, swizzle: "none" };
     case "RGB":
-      return { fpdfFormat: FPDFBitmap_BGR, channels: 3, useReverseByteOrder: false, swizzle: "bgr2rgb" };
+      // Native C++ RGB output via FPDF_REVERSE_BYTE_ORDER — zero JS byte swizzling!
+      return { fpdfFormat: FPDFBitmap_BGR, channels: 3, useReverseByteOrder: true, swizzle: "none" };
     case "BGR":
       return { fpdfFormat: FPDFBitmap_BGR, channels: 3, useReverseByteOrder: false, swizzle: "none" };
     case "Gray":
@@ -184,6 +189,21 @@ export function pdfiumBitmapSpec(format: PdfBitmapFormat): {
     default:
       throw createArgumentError(`Unsupported bitmap format: ${String(format)}`, "render");
   }
+}
+
+export function copyNativeBitmapPixels(
+  bufPtr: bigint,
+  width: number,
+  height: number,
+  stride: number,
+  format: PdfBitmapFormat,
+  swizzle: "none" | "bgra2rgba" | "bgr2rgb",
+  channels: 1 | 3 | 4,
+): PdfBitmap {
+  const totalBytes = stride * height;
+  const rawBuf = Buffer.allocUnsafe(totalBytes);
+  memmove(rawBuf, bufPtr, totalBytes);
+  return extractBitmapPixels(rawBuf, width, height, stride, format, swizzle, channels);
 }
 
 export function extractBitmapPixels(
@@ -393,8 +413,9 @@ export class PdfPage extends OwnedHandle {
     }
 
     try {
-      const bg = options.background ?? 0xffffffff;
-      this._raw.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(bg >>> 0));
+      const rawBg = options.background ?? 0xffffffff;
+      const fillBg = spec.useReverseByteOrder ? swapFillColorRB(rawBg) : rawBg >>> 0;
+      this._raw.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(fillBg));
 
       if (options.matrix) {
         const m = new FS_MATRIX();
@@ -426,8 +447,7 @@ export class PdfPage extends OwnedHandle {
       if (!bufPtr) {
         throw createPdfiumError(this._raw.FPDF_GetLastError(), "FPDFBitmap_GetBuffer");
       }
-      const view = memoryview_at(bufPtr, stride * height, true);
-      return extractBitmapPixels(view, width, height, stride, format, spec.swizzle, spec.channels);
+      return copyNativeBitmapPixels(bufPtr, width, height, stride, format, spec.swizzle, spec.channels);
     } finally {
       this._raw.FPDFBitmap_Destroy(bmp);
     }

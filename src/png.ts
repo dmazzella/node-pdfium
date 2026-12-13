@@ -73,11 +73,14 @@ export function encodePng(
 
   // Prepend PNG filter type 0 (None) to each scanline
   const rawScanlines = Buffer.allocUnsafe((rowBytes + 1) * height);
+  const srcBuf = Buffer.isBuffer(pixels)
+    ? pixels
+    : Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength);
   for (let y = 0; y < height; y++) {
     const dstOffset = y * (rowBytes + 1);
     rawScanlines[dstOffset] = 0;
     const srcStart = y * rowBytes;
-    rawScanlines.set(pixels.subarray(srcStart, srcStart + rowBytes), dstOffset + 1);
+    srcBuf.copy(rawScanlines, dstOffset + 1, srcStart, srcStart + rowBytes);
   }
 
   const compressed = zlib.deflateSync(rawScanlines, {
@@ -92,6 +95,10 @@ export function encodePng(
   ]);
 }
 
+function toUint8Array(src: PixelSource): Uint8Array {
+  return src instanceof Uint8Array ? src : Buffer.from(src);
+}
+
 /**
  * Copy a strided BGRA bitmap into tightly packed RGBA bytes (`width * height * 4`).
  */
@@ -101,6 +108,7 @@ export function convertBgraToRgba(
   height: number,
   srcStride: number,
 ): Buffer {
+  const bytes = toUint8Array(src);
   const dst = Buffer.allocUnsafe(width * height * 4);
   for (let y = 0; y < height; y++) {
     const sRow = y * srcStride;
@@ -108,10 +116,10 @@ export function convertBgraToRgba(
     for (let x = 0; x < width; x++) {
       const si = sRow + x * 4;
       const di = dRow + x * 4;
-      dst[di] = src[si + 2]!;
-      dst[di + 1] = src[si + 1]!;
-      dst[di + 2] = src[si]!;
-      dst[di + 3] = src[si + 3]!;
+      dst[di] = bytes[si + 2]!;
+      dst[di + 1] = bytes[si + 1]!;
+      dst[di + 2] = bytes[si]!;
+      dst[di + 3] = bytes[si + 3]!;
     }
   }
   return dst;
@@ -126,6 +134,7 @@ export function convertBgrToRgb(
   height: number,
   srcStride: number,
 ): Buffer {
+  const bytes = toUint8Array(src);
   const dst = Buffer.allocUnsafe(width * height * 3);
   for (let y = 0; y < height; y++) {
     const sRow = y * srcStride;
@@ -133,9 +142,9 @@ export function convertBgrToRgb(
     for (let x = 0; x < width; x++) {
       const si = sRow + x * 3;
       const di = dRow + x * 3;
-      dst[di] = src[si + 2]!;
-      dst[di + 1] = src[si + 1]!;
-      dst[di + 2] = src[si]!;
+      dst[di] = bytes[si + 2]!;
+      dst[di + 1] = bytes[si + 1]!;
+      dst[di + 2] = bytes[si]!;
     }
   }
   return dst;
@@ -151,14 +160,21 @@ export function copyTightRows(
   srcStride: number,
   bytesPerPixel: number,
 ): Buffer {
+  const bytes = toUint8Array(src);
   const rowBytes = width * bytesPerPixel;
   if (srcStride === rowBytes) {
-    return Buffer.from(src.subarray(0, rowBytes * height));
+    if (Buffer.isBuffer(bytes) && bytes.length === rowBytes * height) {
+      return bytes;
+    }
+    return Buffer.from(bytes.subarray(0, rowBytes * height));
   }
   const dst = Buffer.allocUnsafe(rowBytes * height);
+  const srcBuf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let y = 0; y < height; y++) {
     const sStart = y * srcStride;
-    dst.set(src.subarray(sStart, sStart + rowBytes), y * rowBytes);
+    srcBuf.copy(dst, y * rowBytes, sStart, sStart + rowBytes);
   }
   return dst;
 }

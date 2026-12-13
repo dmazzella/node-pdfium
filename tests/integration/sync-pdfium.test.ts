@@ -105,6 +105,14 @@ describe("sync PdfiumLibrary integration (live libpdfium)", { concurrency: 1 }, 
     // Corner pixel should remain transparent alpha=0
     assert.equal(transparent.data[3], 0);
 
+    // Colored background & channel accuracy check (FPDF_REVERSE_BYTE_ORDER + swapFillColorRB)
+    const coloredRgba = page.render({ width: 100, format: "RGBA", background: 0xff112233 });
+    assert.deepEqual([...coloredRgba.data.subarray(0, 4)], [0x11, 0x22, 0x33, 0xff]);
+    const coloredRgb = page.render({ width: 100, format: "RGB", background: 0xff445566 });
+    assert.deepEqual([...coloredRgb.data.subarray(0, 3)], [0x44, 0x55, 0x66]);
+    const coloredBgra = page.render({ width: 100, format: "BGRA", background: 0xff112233 });
+    assert.deepEqual([...coloredBgra.data.subarray(0, 4)], [0x33, 0x22, 0x11, 0xff]);
+
     // Text extraction, font info, char boxes, rects, and full-text search
     using textPage = page.loadText();
     const fullText = textPage.getText();
