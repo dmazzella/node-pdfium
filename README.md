@@ -10,14 +10,15 @@ Typed, memory-safe **Google PDFium** bindings and dedicated-thread **Executor** 
 
 ## Quick Start
 
-### 1. Install & fetch the official PDFium binary
+### 1. Install (auto-fetches PDFium for your OS/arch)
 
 ```bash
 npm install @node-ctypes/pdfium node-ctypes
-npx pdfium-download
 ```
 
-Or let your app resolve/download automatically on first start with `PdfiumLibrary.initOrDownload()` / `AsyncPdfium.createOrDownload()`.
+During `npm install`, `postinstall` automatically populates `@node-ctypes/pdfium`'s self-contained `vendor/pdfium/<platform>-<arch>/` directory (reusing the shared OS cache `~/.cache/node-pdfium` / `%LOCALAPPDATA%\node-pdfium` so repeated installs are instant).
+
+- Set `PDFIUM_SKIP_DOWNLOAD=1` to skip the `postinstall` download (or use `npm install --ignore-scripts` and run `npx pdfium-download` / `PdfiumLibrary.initOrDownload()` / `AsyncPdfium.createOrDownload()` later).
 
 ### 2. Synchronous API (CLI, scripts, worker threads)
 
@@ -75,9 +76,10 @@ Every high-level handle (`pdfium.raw`, `doc.rawHandle`, `page.rawHandle`, `textP
 2. `PDFIUM_LIBRARY_PATH` environment variable
 3. Caller `{ searchDirs }`
 4. Electron packaged resources (`<process.resourcesPath>/pdfium/<platform>-<arch>/`, `<process.resourcesPath>/pdfium/`, and `<process.resourcesPath>/app.asar.unpacked/vendor/pdfium/...`)
-5. Local `./vendor/pdfium/<platform>-<arch>/`
-6. OS user cache (`~/.cache/node-pdfium/chromium-8206/<platform>-<arch>/` or `%LOCALAPPDATA%\node-pdfium\...`)
-7. System library via `node-ctypes` `find_library("pdfium")`
+5. Self-contained package vendor (`node_modules/@node-ctypes/pdfium/vendor/pdfium/<platform>-<arch>/`, rewriting `.asar` → `.asar.unpacked`)
+6. Local `./vendor/pdfium/<platform>-<arch>/`
+7. OS user cache (`~/.cache/node-pdfium/chromium-8206/<platform>-<arch>/` or `%LOCALAPPDATA%\node-pdfium\...`)
+8. System library via `node-ctypes` `find_library("pdfium")`
 
 Supported prebuilt targets from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries): `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`. Cross-platform downloads are supported via `npx pdfium-download --platform <os> --arch <arch> --dest <dir>` or `ensurePdfiumBinary({ platform, arch, destDir })`.
 

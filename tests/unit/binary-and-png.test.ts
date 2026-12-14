@@ -8,8 +8,10 @@ import {
   DEFAULT_PDFIUM_BUILD,
   PDFIUM_ENV_VAR,
   extractTarGz,
+  getPackageVendorDir,
   getPdfiumDownloadUrl,
   getPdfiumTarget,
+  installVendorBinary,
   normalizeAsarPath,
   resolvePdfiumLibraryPath,
 } from "../../src/binary.ts";
@@ -190,12 +192,66 @@ describe("binary target mapping, resolver & tar.gz extractor", () => {
       fs.mkdirSync(path.dirname(onlyAsarLib), { recursive: true });
       fs.writeFileSync(onlyAsarLib, "cannot-dlopen-in-asar");
       assert.equal(
-        resolvePdfiumLibraryPath({ searchDirs: [onlyAsarDir], resourcesPath: "", cwd: cwdDir }),
+        resolvePdfiumLibraryPath({
+          searchDirs: [onlyAsarDir],
+          resourcesPath: "",
+          packageRoot: "",
+          cwd: cwdDir,
+        }),
         cwdLib,
+      );
+
+      // 6. Self-contained packageRoot vendor lookup wins over cwd/cache and rewrites .asar -> .asar.unpacked
+      const fakePkgRoot = path.join(tmp, "app.asar", "node_modules", "@node-ctypes", "pdfium");
+      const unpackedPkgVendorDir = getPackageVendorDir(
+        process.platform,
+        process.arch,
+        normalizeAsarPath(fakePkgRoot),
+      );
+      const unpackedPkgLib = path.join(unpackedPkgVendorDir, "lib", libName);
+      fs.mkdirSync(path.dirname(unpackedPkgLib), { recursive: true });
+      fs.writeFileSync(unpackedPkgLib, "from-pkg-vendor");
+      assert.equal(
+        resolvePdfiumLibraryPath({
+          resourcesPath: "",
+          packageRoot: fakePkgRoot,
+          cwd: cwdDir,
+          cacheDir: path.join(tmp, "empty-cache"),
+        }),
+        unpackedPkgLib,
       );
     } finally {
       if (prevEnv === undefined) delete process.env[PDFIUM_ENV_VAR];
       else process.env[PDFIUM_ENV_VAR] = prevEnv;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("installVendorBinary populates self-contained vendor dir from local OS cache without network", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "node-pdfium-vendor-"));
+    try {
+      const target = getPdfiumTarget();
+      const platArch = `${target.platform}-${target.arch}`;
+      const cacheRoot = path.join(tmp, "cache");
+      const cachedDir = path.join(cacheRoot, `chromium-${DEFAULT_PDFIUM_BUILD}`, platArch);
+      const cachedLib = path.join(cachedDir, target.libraryRelPath);
+      fs.mkdirSync(path.dirname(cachedLib), { recursive: true });
+      fs.writeFileSync(cachedLib, "CACHED-PDFIUM-BYTES");
+      fs.writeFileSync(path.join(cachedDir, "VERSION"), "BUILD=8206\n");
+      fs.writeFileSync(path.join(cachedDir, "LICENSE"), "BSD-3-Clause\n");
+
+      const vendorDest = path.join(tmp, "pkg-vendor", platArch);
+      const res = await installVendorBinary({
+        cacheDir: cacheRoot,
+        destDir: vendorDest,
+      });
+
+      assert.equal(res.cached, true);
+      assert.equal(res.destDir, vendorDest);
+      assert.equal(fs.readFileSync(res.libraryPath, "utf8"), "CACHED-PDFIUM-BYTES");
+      assert.equal(fs.readFileSync(path.join(vendorDest, "VERSION"), "utf8"), "BUILD=8206\n");
+      assert.equal(fs.readFileSync(path.join(vendorDest, "LICENSE"), "utf8"), "BSD-3-Clause\n");
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

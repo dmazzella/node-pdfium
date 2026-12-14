@@ -1,6 +1,6 @@
 {
   "name": "@node-ctypes/pdfium",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Typed, memory-safe PDFium bindings and dedicated-thread Executor API for Node.js powered by node-ctypes and @node-ctypes/ctypesgen",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -16,7 +16,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "pdfium-download": "./bin/pdfium-download.js"
+    "pdfium-download": "bin/pdfium-download.js"
   },
   "exports": {
     ".": {
@@ -32,6 +32,9 @@
       "import": "./dist/binary.js"
     },
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "bin",
@@ -68,6 +71,7 @@
     "test:mirrored": "npm run build && node scripts/run-tests.ts --mirrored tests/integration",
     "bench": "npm run build && node benchmarks/bench.ts",
     "docs": "typedoc",
+    "postinstall": "node bin/postinstall.js",
     "prepack": "npm run build",
     "prepublishOnly": "npm test"
   },

@@ -6,16 +6,18 @@
 - **`node-ctypes >= 2.18.2`**
 - A prebuilt **PDFium** shared library (`libpdfium.dylib`, `libpdfium.so`, or `pdfium.dll`), which can be fetched automatically with `npx pdfium-download` or `ensurePdfiumBinary()`.
 
-## Installing & Fetching PDFium
+## Installing & Self-Contained Vendor Binary
 
 ```bash
 npm install @node-ctypes/pdfium node-ctypes
-npx pdfium-download
 ```
 
-`pdfium-download` fetches the pinned Chromium PDFium release (`chromium/8206`) from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries) into your OS cache directory (`~/.cache/node-pdfium` on Linux/macOS, `%LOCALAPPDATA%\node-pdfium` on Windows) using pure Node.js (`fetch` + `node:zlib` — no external `tar` or `curl` required).
+During `npm install`, `postinstall` fetches the pinned Chromium PDFium release (`chromium/8206`) from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries) into your OS cache directory (`~/.cache/node-pdfium` on Linux/macOS, `%LOCALAPPDATA%\node-pdfium` on Windows) and copies the native library (`libpdfium.dylib`, `libpdfium.so`, or `pdfium.dll`) + `LICENSE` + `VERSION` into `@node-ctypes/pdfium`'s own `vendor/pdfium/<platform>-<arch>/` directory — using pure Node.js (`fetch` + `node:zlib`, no external `tar` or `curl` required).
 
-To bundle the binary inside a project or Electron app (including cross-platform packaging for another OS/arch):
+- Pass `PDFIUM_SKIP_DOWNLOAD=1` (or `npm install --ignore-scripts`) to skip automatic downloading, e.g. in air-gapped CI or when supplying `PDFIUM_LIBRARY_PATH`.
+- Run `npx pdfium-download` manually at any time to populate the package vendor directory (or `--cache-only` / `--dest <dir>`).
+
+To bundle the binary for another OS/arch (cross-platform packaging):
 
 ```bash
 npx pdfium-download --platform darwin --arch arm64 --dest ./vendor/pdfium/darwin-arm64
@@ -23,14 +25,16 @@ npx pdfium-download --platform darwin --arch arm64 --dest ./vendor/pdfium/darwin
 
 ### Packaging in Electron (`electron-builder`)
 
-Because OS dynamic loaders (`dlopen` / `LoadLibrary`) cannot load shared libraries from inside `app.asar`, bundle the target PDFium binary outside the archive — either via an `afterPack` hook calling `ensurePdfiumBinary({ platform, arch, destDir: path.join(resourcesDir, "pdfium", `${platform}-${arch}`) })` or via `extraResources` pointing to `pdfium/<platform>-<arch>`.
+Because OS dynamic loaders (`dlopen` / `LoadLibrary`) cannot load shared libraries from inside `app.asar`, keep the target PDFium binary outside the archive using either:
+
+- **Same-platform builds (`asarUnpack`)**: add `**/vendor/pdfium/**` (alongside `**/*.node` for `node-ctypes`) to `asarUnpack` — `resolvePdfiumLibraryPath()` automatically rewrites `app.asar/node_modules/@node-ctypes/pdfium/vendor/...` to `app.asar.unpacked/...`.
+- **Cross-platform / universal builds (`afterPack` / `extraResources`)**: call `ensurePdfiumBinary({ platform, arch })` in an `afterPack` hook and copy into `<resourcesDir>/pdfium/<platform>-<arch>/` (and exclude `node_modules/@node-ctypes/pdfium/vendor/**` from `app.asar`).
 
 At runtime inside Electron, `resolvePdfiumLibraryPath()` automatically probes:
 
 1. `process.resourcesPath/pdfium/<platform>-<arch>` and `process.resourcesPath/pdfium`
-2. `process.resourcesPath/app.asar.unpacked/vendor/pdfium/<platform>-<arch>` (and rewrites `.asar` → `.asar.unpacked` for any `searchDirs` / `libraryPath`)
-
-Also keep `asarUnpack: ["**/*.node"]` so `node-ctypes`'s native addon is unpacked on disk.
+2. `process.resourcesPath/app.asar.unpacked/vendor/pdfium/<platform>-<arch>`
+3. `node_modules/@node-ctypes/pdfium/vendor/pdfium/<platform>-<arch>` (automatically rewriting `.asar` → `.asar.unpacked`)
 
 Or pass an explicit path or environment variable:
 

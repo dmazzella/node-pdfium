@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-14
+
+### Added
+- Self-contained `postinstall` script (`bin/postinstall.js`) and exported
+  `installVendorBinary()` / `getPackageVendorDir()` / `PDFIUM_SKIP_DOWNLOAD_ENV`:
+  on `npm install`, automatically populates `<packageRoot>/vendor/pdfium/<platform>-<arch>/`
+  using the shared OS download cache (opt-out via `PDFIUM_SKIP_DOWNLOAD=1` or an
+  existing `PDFIUM_LIBRARY_PATH`; skips cleanly on fresh source clones before build).
+- Package-local vendor discovery in `resolvePdfiumLibraryPath()` (supporting
+  `options.packageRoot` and Electron `app.asar` → `app.asar.unpacked` rewriting).
+- `--cache-only` flag in `pdfium-download` CLI (default now installs into the
+  self-contained package vendor dir, falling back to OS cache if read-only).
+- `publishConfig` (`access: "public"`) and npm Trusted Publishing (`OIDC` +
+  `--provenance`) job on version tags in `.github/workflows/ci.yml`.
+
+### Fixed
+- Normalized `bin.pdfium-download` in `package.json` (`bin/pdfium-download.js`
+  without leading `./`) to avoid `npm pkg fix` warnings during publish.
+
 ## [0.1.1] - 2026-12-14
 
 ### Added
@@ -61,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit tests, live integration tests (default and Electron-safe mirror mode),
   user guides, and cross-platform CI (Ubuntu, macOS, Windows).
 
-[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/dmazzella/node-pdfium/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dmazzella/node-pdfium/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dmazzella/node-pdfium/releases/tag/v0.1.0

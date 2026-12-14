@@ -10,10 +10,13 @@ export { encodePng, type EncodePngOptions } from "./png.ts";
 export {
   DEFAULT_PDFIUM_BUILD,
   PDFIUM_ENV_VAR,
+  PDFIUM_SKIP_DOWNLOAD_ENV,
   ensurePdfiumBinary,
   getDefaultCacheDir,
+  getPackageVendorDir,
   getPdfiumDownloadUrl,
   getPdfiumTarget,
+  installVendorBinary,
   normalizeAsarPath,
   resolvePdfiumLibraryPath,
   type DownloadPdfiumOptions,

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { find_library } from "node-ctypes";
 
@@ -12,6 +13,11 @@ export const DEFAULT_PDFIUM_BUILD = "8206";
 
 /** Environment variable checked first when locating the PDFium shared library. */
 export const PDFIUM_ENV_VAR = "PDFIUM_LIBRARY_PATH";
+
+/** Environment variable to skip automatic binary download during `npm install` (`postinstall`). */
+export const PDFIUM_SKIP_DOWNLOAD_ENV = "PDFIUM_SKIP_DOWNLOAD";
+
+const PACKAGE_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 export type SupportedPlatform = "darwin" | "linux" | "win32";
 export type SupportedArch = "arm64" | "x64";
@@ -37,6 +43,11 @@ export interface ResolveBinaryOptions {
    * running under Electron). Pass `""` to disable packaged-resources lookup.
    */
   resourcesPath?: string;
+  /**
+   * Override `@node-ctypes/pdfium`'s own package root directory used for self-contained
+   * `<packageRoot>/vendor/pdfium/<platform>-<arch>` lookup. Pass `""` to disable package-local lookup.
+   */
+  packageRoot?: string;
   /** Override base cache directory (default: OS user cache dir + `node-pdfium`). */
   cacheDir?: string;
   /** PDFium build number to look up inside the cache directory (default: `DEFAULT_PDFIUM_BUILD`). */
@@ -159,6 +170,18 @@ export function getDefaultCacheDir(): string {
   return path.join(os.homedir(), ".cache", "node-pdfium");
 }
 
+/**
+ * Return the self-contained package vendor directory (`<packageRoot>/vendor/pdfium/<platform>-<arch>`)
+ * populated by `postinstall` and `pdfium-download`.
+ */
+export function getPackageVendorDir(
+  platform: string = process.platform,
+  arch: string = process.arch,
+  packageRoot: string = PACKAGE_ROOT,
+): string {
+  return path.join(path.resolve(packageRoot), "vendor", "pdfium", `${platform}-${arch}`);
+}
+
 const IS_ASAR_SEGMENT_RE = /(^|[\\/])[^\\/]+\.asar(?=[\\/]|$)/i;
 const ASAR_SEGMENT_REPLACE_RE = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/gi;
 
@@ -212,9 +235,11 @@ function resolveExplicitFilePath(filePath: string): string {
  * 3. `options.searchDirs` (rewriting `.asar` → `.asar.unpacked`)
  * 4. Electron packaged resources (`<resourcesPath>/pdfium/<platform>-<arch>`,
  *    `<resourcesPath>/pdfium`, and `<resourcesPath>/app.asar.unpacked/vendor/pdfium/...`)
- * 5. Local `<cwd>/vendor/pdfium/<platform>-<arch>` and `<cwd>/vendor/pdfium`
- * 6. Cache directory `<cacheDir>/chromium-<build>/<platform>-<arch>`
- * 7. System library search via `node-ctypes`'s `find_library("pdfium")`
+ * 5. Self-contained package vendor (`<packageRoot>/vendor/pdfium/<platform>-<arch>` and
+ *    `<packageRoot>/vendor/pdfium`, rewriting `.asar` → `.asar.unpacked`)
+ * 6. Local `<cwd>/vendor/pdfium/<platform>-<arch>` and `<cwd>/vendor/pdfium`
+ * 7. Cache directory `<cacheDir>/chromium-<build>/<platform>-<arch>`
+ * 8. System library search via `node-ctypes`'s `find_library("pdfium")`
  */
 export function resolvePdfiumLibraryPath(options: ResolveBinaryOptions = {}): string | null {
   if (options.libraryPath) {
@@ -253,6 +278,19 @@ export function resolvePdfiumLibraryPath(options: ResolveBinaryOptions = {}): st
       path.join(resRoot, "app.asar.unpacked", "vendor", "pdfium"),
     ];
     for (const dir of electronDirs) {
+      const found = probeDirectory(dir, fileNames);
+      if (found) return found;
+    }
+  }
+
+  const rawPkgRoot = options.packageRoot !== undefined ? options.packageRoot : PACKAGE_ROOT;
+  if (rawPkgRoot.trim().length > 0) {
+    const pkgRoot = path.resolve(rawPkgRoot.trim());
+    const pkgVendorDirs = [
+      path.join(pkgRoot, "vendor", "pdfium", platArch),
+      path.join(pkgRoot, "vendor", "pdfium"),
+    ];
+    for (const dir of pkgVendorDirs) {
       const found = probeDirectory(dir, fileNames);
       if (found) return found;
     }
@@ -486,5 +524,78 @@ export async function ensurePdfiumBinary(
     libraryPath,
     includeDir,
     cached: false,
+  };
+}
+
+/**
+ * Populate the self-contained vendor directory (`<packageRoot>/vendor/pdfium/<platform>-<arch>`
+ * by default) using the OS download cache so repeated installs across projects reuse the cached
+ * PDFium binary without hitting the network again.
+ */
+export async function installVendorBinary(
+  options: DownloadPdfiumOptions = {},
+): Promise<DownloadPdfiumResult> {
+  const build = (options.build ?? DEFAULT_PDFIUM_BUILD).replace(/^chromium\//, "");
+  const target = getPdfiumTarget(options.platform, options.arch);
+  const vendorDir = path.resolve(
+    options.destDir ?? getPackageVendorDir(target.platform, target.arch),
+  );
+  const vendorLibPath = path.join(vendorDir, target.libraryRelPath);
+  const vendorIncludeDir = path.join(vendorDir, "include");
+
+  const hasHeaders = !options.includeHeaders || isExistingFile(path.join(vendorIncludeDir, "fpdfview.h"));
+  if (!options.force && isExistingFile(vendorLibPath) && hasHeaders) {
+    return {
+      build,
+      target,
+      destDir: vendorDir,
+      libraryPath: vendorLibPath,
+      includeDir: vendorIncludeDir,
+      cached: true,
+    };
+  }
+
+  // First ensure the binary is in the shared OS cache (reused across projects / offline installs)
+  const cachedRes = await ensurePdfiumBinary({
+    build,
+    platform: target.platform,
+    arch: target.arch,
+    cacheDir: options.cacheDir,
+    includeHeaders: options.includeHeaders,
+    force: options.force,
+    url: options.url,
+  });
+
+  // Atomically copy the shared library + metadata into vendorDir
+  fs.mkdirSync(path.dirname(vendorLibPath), { recursive: true });
+  const tmpLibPath = `${vendorLibPath}.tmp.${process.pid}`;
+  fs.copyFileSync(cachedRes.libraryPath, tmpLibPath);
+  if (target.platform !== "win32") {
+    try {
+      fs.chmodSync(tmpLibPath, 0o755);
+    } catch {
+      // Ignore chmod restrictions on special filesystems
+    }
+  }
+  fs.renameSync(tmpLibPath, vendorLibPath);
+
+  for (const metaFile of ["VERSION", "LICENSE", "args.gn"]) {
+    const srcMeta = path.join(cachedRes.destDir, metaFile);
+    if (isExistingFile(srcMeta)) {
+      fs.copyFileSync(srcMeta, path.join(vendorDir, metaFile));
+    }
+  }
+
+  if (options.includeHeaders && fs.existsSync(cachedRes.includeDir)) {
+    fs.cpSync(cachedRes.includeDir, vendorIncludeDir, { recursive: true, force: true });
+  }
+
+  return {
+    build,
+    target,
+    destDir: vendorDir,
+    libraryPath: vendorLibPath,
+    includeDir: vendorIncludeDir,
+    cached: cachedRes.cached,
   };
 }
