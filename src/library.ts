@@ -11,9 +11,10 @@ import {
   type DownloadPdfiumOptions,
 } from "./binary.ts";
 import { createBinaryNotFoundError, createPdfiumError } from "./errors.ts";
+import { createFileStreamSource, createManagedFileAccess } from "./file-access.ts";
 import { OwnedHandle } from "./lifetime.ts";
 import { PdfDocument } from "./document.ts";
-import type { OpenDocumentOptions, PdfiumInitOptions } from "./types.ts";
+import type { OpenDocumentOptions, PdfCustomSource, PdfiumInitOptions } from "./types.ts";
 
 /**
  * Managed synchronous PDFium runtime.
@@ -123,10 +124,56 @@ export class PdfiumLibrary extends OwnedHandle {
   }
 
   /**
-   * Open a PDF file from disk (read into memory for full Unicode path compatibility on all OSes).
+   * Open a PDF document using a random-access {@link PdfCustomSource} (`FPDF_LoadCustomDocument`),
+   * reading only the byte ranges PDFium needs without loading the entire PDF into RAM.
+   */
+  openCustom(source: PdfCustomSource, options: OpenDocumentOptions = {}): PdfDocument {
+    this.assertOpen("openCustom");
+    const fileAccess = createManagedFileAccess(source, {
+      threadSafe: false,
+      operation: "openCustom",
+    });
+    const handle = this._raw.FPDF_LoadCustomDocument(
+      byref(fileAccess.struct),
+      options.password ?? null,
+    );
+    if (!handle) {
+      const err = createPdfiumError(this._raw.FPDF_GetLastError(), "FPDF_LoadCustomDocument");
+      fileAccess.release();
+      throw err;
+    }
+    return new PdfDocument(this._raw, handle, null, this, [fileAccess.struct], () =>
+      fileAccess.release(),
+    );
+  }
+
+  /**
+   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadCustomDocument` backed
+   * by an OS file descriptor), avoiding loading huge PDFs into memory.
+   */
+  openFileStream(filePath: string, options: OpenDocumentOptions = {}): PdfDocument {
+    this.assertOpen("openFileStream");
+    const source = createFileStreamSource(filePath);
+    try {
+      return this.openCustom(source, options);
+    } catch (err) {
+      source.close?.();
+      throw err;
+    }
+  }
+
+  /**
+   * Open a PDF file from disk.
+   *
+   * - By default (`streaming: false`), reads the file into memory for maximum speed and full Unicode
+   *   path compatibility across OSes.
+   * - Pass `{ streaming: true }` to delegate to {@link openFileStream} (`FPDF_LoadCustomDocument`).
    */
   openFile(filePath: string, options: OpenDocumentOptions = {}): PdfDocument {
     this.assertOpen("openFile");
+    if (options.streaming) {
+      return this.openFileStream(filePath, options);
+    }
     const buf = fs.readFileSync(filePath);
     return this.openDocument(buf, options);
   }

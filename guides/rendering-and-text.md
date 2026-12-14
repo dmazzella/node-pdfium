@@ -24,6 +24,37 @@ const transparent = page.render({ scale: 2, format: "RGBA", background: 0x000000
 
 // Rotated 90° clockwise in grayscale
 const gray = page.render({ scale: 1, rotation: 90, format: "Gray", grayscale: true });
+
+// Cropped margins (left, bottom, right, top in PDF points)
+const cropped = page.render({
+  dpi: 150,
+  crop: { left: 36, bottom: 36, right: 36, top: 36 },
+});
+
+// Dark-mode color scheme via FPDF_COLORSCHEME
+const dark = page.render({
+  dpi: 150,
+  background: 0xff111827,
+  colorScheme: {
+    pathFill: 0xff38bdf8,
+    pathStroke: 0xff38bdf8,
+    textFill: 0xfff8fafc,
+    textStroke: 0xfff8fafc,
+  },
+});
+```
+
+### Tile Rendering with `PdfMatrix`
+
+```ts
+import { PdfMatrix } from "@node-ctypes/pdfium";
+
+// Render a 256×256 tile starting at device pixel (200, 300) at 2× zoom
+const tile = page.render({
+  width: 256,
+  height: 256,
+  matrix: PdfMatrix.scale(2, 2).translate(-200, -300),
+});
 ```
 
 ### Coordinate Mapping (`deviceToPage` / `pageToDevice`)

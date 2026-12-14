@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Streaming random-access PDF loading (`FPDF_LoadCustomDocument`)**:
+  - Added `openCustom(source, options)`, `openFileStream(filePath, options)`,
+    and `openFile(filePath, { streaming: true })` to both `PdfiumLibrary` (via
+    native `callback`) and `AsyncPdfium` (via `threadSafeCallback` on the
+    dedicated `Executor` thread), plus exported `createFileStreamSource()` and
+    `createBufferSource()` helpers.
+  - Native `FPDF_FILEACCESS` structs, callbacks, and file descriptors stay
+    pinned until after `FPDF_CloseDocument` completes.
+- **Advanced rendering (`crop`, `colorScheme`, `PdfMatrix`, tile `FPDF_FFLDraw`)**:
+  - Added immutable fluent `PdfMatrix` class (`identity`, `from`, `translate`,
+    `scale`, `rotate`, `skew`, `mirror`, `multiply`, `determinant`, `onPoint`,
+    `onRect`, `toArray`, `toPlain`) and `PdfMatrixLike` interface.
+  - Added `crop` margin trimming (object `{ left?, bottom?, right?, top? }` or
+    4-tuple `[left, bottom, right, top]` in PDF points) across all 4 rotations
+    (`0`, `90`, `180`, `270`) with aligned `FPDF_FFLDraw` form rendering.
+  - Added `colorScheme` (`PdfColorScheme` / `FPDF_COLORSCHEME`) progressive
+    rendering for dark mode and high-contrast themes via
+    `FPDF_RenderPageBitmapWithColorScheme_Start` / `FPDF_RenderPage_Continue` /
+    `FPDF_RenderPage_Close`.
+  - Enabled pixel-aligned `FPDF_FFLDraw` form/signature rendering for
+    axis-aligned `matrix` tile renders without sub-bitmap clipping.
+- **Page objects, `PdfImage` extraction/embedding & document editing**:
+  - Added `PdfObject` and `PdfImage` with deterministic ownership tracking
+    (`OwnedHandle.reparent`), recursive Form XObject traversal
+    (`page.getObjects({ filter, maxDepth })`, `page.getImages({ maxDepth })`),
+    image metadata/filters/raw/decoded extraction, smart `img.extract()`
+    (lossless JPEG/JP2 or PNG fallback), `doc.createImageObject()`,
+    `img.loadJpeg({ inline })`, `img.setBitmap()`, `img.setImageMatrix()`,
+    `page.insertObject()`, `page.removeObject()`, and `page.generateContent()`.
+  - Added page mutators (`setRotation`, `setMediaBox`, `setCropBox`,
+    `setBleedBox`, `setTrimBox`, `setArtBox`, `getBoxes`), attachment writing &
+    deletion (`addAttachment`, `deleteAttachment`, plus optional `description`
+    and `subtype` fields on `PdfAttachment`), `importPagesByIndex()`, N-up
+    imposition (`importNPagesToOne()`), and `copyViewerPreferences()`.
+- **Full Sync ↔ Async API parity**:
+  - Added `getFileVersion`, `getPermissions`, `getSecurityHandlerRevision`,
+    `isTagged`, `getPageLabel`, `getPageRotation`, `setPageRotation`,
+    `getPageBoxes`, `setPageBox`, `getAttachments`, `addAttachment`,
+    `deleteAttachment`, `getPageLinks`, `getPageAnnotations`,
+    `getPageObjectCount`, `extractPageImages`, `flattenPage`, `newPage`,
+    `importPagesByIndex`, `importNPagesToOne`, `copyViewerPreferences`, and
+    `userFontPaths` support on `AsyncPdfium` / `AsyncPdfDocument`.
+  - Added `page.getSignatureWidgets()` and `doc.getPageSignatureWidgets()` to
+    the synchronous API.
+- **Built-in `pdfium` CLI (`bin/pdfium.js`, exported `runCli` & `parsePageRange`)**:
+  - Added 11 subcommands: `info`, `render`, `text`, `search`, `toc`,
+    `signatures`, `extract-images`, `attachments`, `arrange` (alias `merge`),
+    `tile`, and `download`.
+
+### Fixed
+- Added `FPDFBookmark_GetAction` → `FPDFAction_GetDest` destination fallback to
+  `AsyncPdfDocument.getBookmarks()` (matching `PdfDocument.getBookmarks()`).
+- Added bounds validation to `AsyncPdfDocument.deletePage()` matching
+  `PdfDocument.deletePage()`.
+
 ## [0.1.2] - 2026-12-14
 
 ### Added
@@ -80,7 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit tests, live integration tests (default and Electron-safe mirror mode),
   user guides, and cross-platform CI (Ubuntu, macOS, Windows).
 
-[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dmazzella/node-pdfium/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/dmazzella/node-pdfium/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dmazzella/node-pdfium/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dmazzella/node-pdfium/releases/tag/v0.1.0

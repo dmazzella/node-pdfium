@@ -151,6 +151,31 @@ export function convertBgrToRgb(
 }
 
 /**
+ * Copy a strided BGRx bitmap (4 bytes/pixel, unused 4th byte) into tightly packed RGB bytes (`width * height * 3`).
+ */
+export function convertBgrxToRgb(
+  src: PixelSource,
+  width: number,
+  height: number,
+  srcStride: number,
+): Buffer {
+  const bytes = toUint8Array(src);
+  const dst = Buffer.allocUnsafe(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    const sRow = y * srcStride;
+    const dRow = y * width * 3;
+    for (let x = 0; x < width; x++) {
+      const si = sRow + x * 4;
+      const di = dRow + x * 3;
+      dst[di] = bytes[si + 2]!;
+      dst[di + 1] = bytes[si + 1]!;
+      dst[di + 2] = bytes[si]!;
+    }
+  }
+  return dst;
+}
+
+/**
  * Copy a strided buffer into a tightly packed `Buffer` (`width * height * bytesPerPixel`).
  */
 export function copyTightRows(

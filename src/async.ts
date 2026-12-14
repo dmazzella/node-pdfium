@@ -1,8 +1,11 @@
 import fs from "node:fs/promises";
 import {
+  ARRAY,
   Executor,
   POINTER,
   byref,
+  c_char_p,
+  c_float,
   c_int32,
   c_ulong,
   c_void_p,
@@ -10,26 +13,40 @@ import {
   threadSafeCallback,
 } from "node-ctypes";
 import {
+  FLATTEN_NOTHINGTODO,
+  FLATTEN_SUCCESS,
+  FLAT_NORMALDISPLAY,
+  FLAT_PRINT,
   FPDF_ANNOT_WIDGET,
+  FPDF_COLORSCHEME,
   FPDF_CONSECUTIVE,
   FPDF_FILEWRITE,
   FPDF_FORMFIELD_SIGNATURE,
   FPDF_FORMFILLINFO,
+  FPDF_IMAGEOBJ_METADATA,
   FPDF_INCREMENTAL,
   FPDF_LIBRARY_CONFIG,
+  FPDF_LINK,
   FPDF_MATCHCASE,
   FPDF_MATCHWHOLEWORD,
   FPDF_NO_INCREMENTAL,
+  FPDF_PAGEOBJ_FORM,
+  FPDF_PAGEOBJ_IMAGE,
   FPDF_REMOVE_SECURITY,
+  FPDF_RENDER_FAILED,
+  FPDF_RENDER_TOBECONTINUED,
   FPDF_REVERSE_BYTE_ORDER,
   FS_MATRIX,
   FS_RECTF,
   FS_SIZEF,
+  IFSDK_PAUSE,
   loadLibrary,
   type ExecutorBindings,
   type FPDF_BOOKMARK,
   type FPDF_DOCUMENT,
   type FPDF_FORMHANDLE,
+  type FPDF_PAGE,
+  type FPDF_PAGEOBJECT,
   type LibraryBindings,
 } from "./raw/pdfium_raw.ts";
 import {
@@ -44,19 +61,36 @@ import {
   createLifecycleError,
   createPdfiumError,
 } from "./errors.ts";
+import { createFileStreamSource, createManagedFileAccess } from "./file-access.ts";
 import { decodeUtf16LeZ, encodeUtf16LeZ } from "./lifetime.ts";
 import {
+  ANNOT_SUBTYPE_NAMES,
   buildRenderFlags,
-  computeTargetDimensions,
+  computeRenderGeometry,
   copyNativeBitmapPixels,
+  extractAxisAlignedFormRect,
   pdfiumBitmapSpec,
+  pdfiumCodeToRotation,
+  rotationToPdfiumCode,
   swapFillColorRB,
 } from "./page.ts";
+import { decodeNativePdfiumBitmapBuffer } from "./page-object.ts";
 import type {
+  AddAttachmentOptions,
+  ExtractImageOptions,
+  NUpOptions,
   OpenDocumentOptions,
+  PdfAnnotationInfo,
+  PdfAttachment,
   PdfBookmark,
+  PdfCustomSource,
+  PdfExtractedImage,
+  PdfFlattenResult,
+  PdfLink,
   PdfMetadata,
+  PdfPageBoxes,
   PdfRect,
+  PdfRotation,
   PdfSignatureInfo,
   PdfSignatureWidgetInfo,
   PdfSize,
@@ -116,8 +150,10 @@ export class AsyncPdfDocument implements AsyncDisposable {
   private readonly _handle: FPDF_DOCUMENT;
   private readonly _runExclusive: <T>(task: () => Promise<T>) => Promise<T>;
   private readonly _onClose: (doc: AsyncPdfDocument) => void;
-  // Retained strongly for the native lifetime of FPDF_LoadMemDocument64 and FPDF_FORMFILLINFO
+  private readonly _registerDoc: (handle: FPDF_DOCUMENT) => AsyncPdfDocument;
+  // Retained strongly for the native lifetime of FPDF_LoadMemDocument64 / FPDF_FORMFILLINFO / FPDF_FILEACCESS
   private readonly _pinned = new Set<unknown>();
+  private readonly _onRelease?: () => void;
   private _formHandle: FPDF_FORMHANDLE | null = null;
   private _closed = false;
 
@@ -127,12 +163,20 @@ export class AsyncPdfDocument implements AsyncDisposable {
     sourceBuffer: Buffer | null,
     runExclusive: <T>(task: () => Promise<T>) => Promise<T>,
     onClose: (doc: AsyncPdfDocument) => void,
+    registerDoc: (handle: FPDF_DOCUMENT) => AsyncPdfDocument,
+    pinnedExtra?: readonly unknown[],
+    onRelease?: () => void,
   ) {
     this._fn = fn;
     this._handle = handle;
     if (sourceBuffer !== null) this._pinned.add(sourceBuffer);
+    if (pinnedExtra) {
+      for (const item of pinnedExtra) this._pinned.add(item);
+    }
     this._runExclusive = runExclusive;
     this._onClose = onClose;
+    this._registerDoc = registerDoc;
+    this._onRelease = onRelease;
   }
 
   get closed(): boolean {
@@ -172,9 +216,46 @@ export class AsyncPdfDocument implements AsyncDisposable {
     return this._formHandle;
   }
 
+  private async _loadPageUnlocked(index: number, op: string): Promise<FPDF_PAGE> {
+    const count = Math.max(0, await this._fn.FPDF_GetPageCount(this._handle));
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      throw createArgumentError(`Page index ${index} out of bounds (pageCount=${count})`, op);
+    }
+    const page = await this._fn.FPDF_LoadPage(this._handle, index);
+    if (!page) {
+      throw createPdfiumError(await this._fn.FPDF_GetLastError(), `FPDF_LoadPage(${index})`);
+    }
+    return page;
+  }
+
   async getPageCount(): Promise<number> {
     return this._runDocOp("getPageCount", async () =>
       Math.max(0, await this._fn.FPDF_GetPageCount(this._handle)),
+    );
+  }
+
+  async getFileVersion(): Promise<number | null> {
+    return this._runDocOp("getFileVersion", async () => {
+      const ver = new c_int32(0);
+      return (await this._fn.FPDF_GetFileVersion(this._handle, byref(ver))) ? ver.value : null;
+    });
+  }
+
+  async getPermissions(): Promise<number> {
+    return this._runDocOp("getPermissions", async () =>
+      Number(await this._fn.FPDF_GetDocPermissions(this._handle)),
+    );
+  }
+
+  async getSecurityHandlerRevision(): Promise<number> {
+    return this._runDocOp("getSecurityHandlerRevision", async () =>
+      await this._fn.FPDF_GetSecurityHandlerRevision(this._handle),
+    );
+  }
+
+  async isTagged(): Promise<boolean> {
+    return this._runDocOp("isTagged", async () =>
+      (await this._fn.FPDFCatalog_IsTagged(this._handle)) !== 0,
     );
   }
 
@@ -186,6 +267,111 @@ export class AsyncPdfDocument implements AsyncDisposable {
         throw createArgumentError(`Invalid page index ${index} for getPageSize`, "getPageSize");
       }
       return { width: size.width, height: size.height };
+    });
+  }
+
+  async getPageLabel(index: number): Promise<string | null> {
+    return this._runDocOp("getPageLabel", async () => {
+      const label = await readUtf16Async((buf, len) =>
+        this._fn.FPDF_GetPageLabel(this._handle, index, buf, len),
+      );
+      return label.length > 0 ? label : null;
+    });
+  }
+
+  async getPageRotation(index: number): Promise<PdfRotation> {
+    return this._runDocOp("getPageRotation", async () => {
+      const page = await this._loadPageUnlocked(index, "getPageRotation");
+      try {
+        return pdfiumCodeToRotation(await this._fn.FPDFPage_GetRotation(page));
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  async setPageRotation(index: number, rotation: PdfRotation): Promise<void> {
+    return this._runDocOp("setPageRotation", async () => {
+      const code = rotationToPdfiumCode(rotation);
+      const page = await this._loadPageUnlocked(index, "setPageRotation");
+      try {
+        await this._fn.FPDFPage_SetRotation(page, code);
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  async getPageBoxes(index: number): Promise<PdfPageBoxes> {
+    return this._runDocOp("getPageBoxes", async () => {
+      const page = await this._loadPageUnlocked(index, "getPageBoxes");
+      try {
+        const readBox = async (
+          fn: (
+            p: FPDF_PAGE,
+            l: ReturnType<typeof byref>,
+            b: ReturnType<typeof byref>,
+            r: ReturnType<typeof byref>,
+            t: ReturnType<typeof byref>,
+          ) => Promise<number>,
+        ): Promise<PdfRect | null> => {
+          const l = new c_float(0);
+          const b = new c_float(0);
+          const r = new c_float(0);
+          const t = new c_float(0);
+          if (!(await fn(page, byref(l), byref(b), byref(r), byref(t)))) return null;
+          return { left: l.value, bottom: b.value, right: r.value, top: t.value };
+        };
+
+        const mediaBox = await readBox((p, l, b, r, t) => this._fn.FPDFPage_GetMediaBox(p, l, b, r, t));
+        const cropBox = await readBox((p, l, b, r, t) => this._fn.FPDFPage_GetCropBox(p, l, b, r, t));
+        const bleedBox = await readBox((p, l, b, r, t) => this._fn.FPDFPage_GetBleedBox(p, l, b, r, t));
+        const trimBox = await readBox((p, l, b, r, t) => this._fn.FPDFPage_GetTrimBox(p, l, b, r, t));
+        const artBox = await readBox((p, l, b, r, t) => this._fn.FPDFPage_GetArtBox(p, l, b, r, t));
+        const bboxRect = new FS_RECTF();
+        const boundingBox = (await this._fn.FPDF_GetPageBoundingBox(page, byref(bboxRect)))
+          ? {
+              left: bboxRect.left,
+              bottom: bboxRect.bottom,
+              right: bboxRect.right,
+              top: bboxRect.top,
+            }
+          : null;
+        return { mediaBox, cropBox, bleedBox, trimBox, artBox, boundingBox };
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  async setPageBox(
+    index: number,
+    box: "media" | "crop" | "bleed" | "trim" | "art",
+    rect: PdfRect,
+  ): Promise<void> {
+    return this._runDocOp("setPageBox", async () => {
+      const page = await this._loadPageUnlocked(index, "setPageBox");
+      try {
+        switch (box) {
+          case "media":
+            await this._fn.FPDFPage_SetMediaBox(page, rect.left, rect.bottom, rect.right, rect.top);
+            break;
+          case "crop":
+            await this._fn.FPDFPage_SetCropBox(page, rect.left, rect.bottom, rect.right, rect.top);
+            break;
+          case "bleed":
+            await this._fn.FPDFPage_SetBleedBox(page, rect.left, rect.bottom, rect.right, rect.top);
+            break;
+          case "trim":
+            await this._fn.FPDFPage_SetTrimBox(page, rect.left, rect.bottom, rect.right, rect.top);
+            break;
+          case "art":
+            await this._fn.FPDFPage_SetArtBox(page, rect.left, rect.bottom, rect.right, rect.top);
+            break;
+        }
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
     });
   }
 
@@ -231,6 +417,15 @@ export class AsyncPdfDocument implements AsyncDisposable {
           if (dest) {
             const idx = await this._fn.FPDFDest_GetDestPageIndex(this._handle, dest);
             if (idx >= 0) pageIndex = idx;
+          } else {
+            const action = await this._fn.FPDFBookmark_GetAction(cur);
+            if (action) {
+              const actionDest = await this._fn.FPDFAction_GetDest(this._handle, action);
+              if (actionDest) {
+                const idx = await this._fn.FPDFDest_GetDestPageIndex(this._handle, actionDest);
+                if (idx >= 0) pageIndex = idx;
+              }
+            }
           }
           const children = await walk(cur, depth + 1);
           items.push({ title, pageIndex, children });
@@ -239,6 +434,92 @@ export class AsyncPdfDocument implements AsyncDisposable {
         return items;
       };
       return walk(null, 0);
+    });
+  }
+
+  async getAttachments(): Promise<PdfAttachment[]> {
+    return this._runDocOp("getAttachments", async () => {
+      const count = await this._fn.FPDFDoc_GetAttachmentCount(this._handle);
+      if (count <= 0) return [];
+      const attachments: PdfAttachment[] = [];
+      for (let i = 0; i < count; i++) {
+        const att = await this._fn.FPDFDoc_GetAttachment(this._handle, i);
+        if (!att) continue;
+        const name = await readUtf16Async((buf, len) =>
+          this._fn.FPDFAttachment_GetName(att, buf, len),
+        );
+        const description = await readUtf16Async((buf, len) =>
+          this._fn.FPDFAttachment_GetDescription(att, buf, len),
+        );
+        const subtype = await readUtf16Async((buf, len) =>
+          this._fn.FPDFAttachment_GetSubtype(att, buf, len),
+        );
+        const outLen = new c_ulong(0n);
+        let data = Buffer.alloc(0);
+        if (
+          (await this._fn.FPDFAttachment_GetFile(att, null, 0, byref(outLen))) &&
+          outLen.value > 0n
+        ) {
+          const lenNum = Number(outLen.value);
+          const buf = Buffer.alloc(lenNum);
+          const outLen2 = new c_ulong(0n);
+          if (await this._fn.FPDFAttachment_GetFile(att, buf, lenNum, byref(outLen2))) {
+            data = buf.subarray(0, Math.min(Number(outLen2.value), lenNum));
+          }
+        }
+        attachments.push({
+          index: i,
+          name,
+          data,
+          ...(description ? { description } : {}),
+          ...(subtype ? { subtype } : {}),
+        });
+      }
+      return attachments;
+    });
+  }
+
+  async addAttachment(
+    name: string,
+    data: Buffer | Uint8Array,
+    options: AddAttachmentOptions = {},
+  ): Promise<void> {
+    return this._runDocOp("addAttachment", async () => {
+      if (!name) {
+        throw createArgumentError("Attachment name must not be empty", "addAttachment");
+      }
+      const nameBuf = encodeUtf16LeZ(name);
+      const att = await this._fn.FPDFDoc_AddAttachment(this._handle, nameBuf);
+      if (!att) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFDoc_AddAttachment");
+      }
+      const payload = Buffer.isBuffer(data)
+        ? data
+        : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      const ok = await this._fn.FPDFAttachment_SetFile(att, this._handle, payload, payload.length);
+      if (!ok) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFAttachment_SetFile");
+      }
+      if (options.description !== undefined) {
+        const descBuf = encodeUtf16LeZ(options.description);
+        await this._fn.FPDFAttachment_SetDescription(att, descBuf);
+      }
+    });
+  }
+
+  async deleteAttachment(index: number): Promise<void> {
+    return this._runDocOp("deleteAttachment", async () => {
+      const count = await this._fn.FPDFDoc_GetAttachmentCount(this._handle);
+      if (!Number.isInteger(index) || index < 0 || index >= count) {
+        throw createArgumentError(
+          `Attachment index ${index} out of bounds (count=${count})`,
+          "deleteAttachment",
+        );
+      }
+      const ok = await this._fn.FPDFDoc_DeleteAttachment(this._handle, index);
+      if (!ok) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFDoc_DeleteAttachment");
+      }
     });
   }
 
@@ -340,32 +621,289 @@ export class AsyncPdfDocument implements AsyncDisposable {
     });
   }
 
+  /** Extract all hyperlinks and internal page links on page `index`. */
+  async getPageLinks(index: number): Promise<PdfLink[]> {
+    return this._runDocOp("getPageLinks", async () => {
+      const page = await this._loadPageUnlocked(index, "getPageLinks");
+      try {
+        const links: PdfLink[] = [];
+        const startPos = new c_int32(0);
+        const linkPtr = new FPDF_LINK();
+        const linkOut = byref(linkPtr as unknown as { _buffer: Buffer });
+
+        while (await this._fn.FPDFLink_Enumerate(page, byref(startPos), linkOut)) {
+          if (linkPtr.address === 0n) continue;
+          const link = linkPtr;
+          const fsRect = new FS_RECTF();
+          const hasRect = await this._fn.FPDFLink_GetAnnotRect(link, byref(fsRect));
+          const rect: PdfRect | null = hasRect
+            ? { left: fsRect.left, bottom: fsRect.bottom, right: fsRect.right, top: fsRect.top }
+            : null;
+
+          let uri: string | null = null;
+          let destPageIndex: number | null = null;
+
+          const action = await this._fn.FPDFLink_GetAction(link);
+          if (action) {
+            uri = await readByteStringAsync((buf, len) =>
+              this._fn.FPDFAction_GetURIPath(this._handle, action, buf, len),
+            );
+            const actionDest = await this._fn.FPDFAction_GetDest(this._handle, action);
+            if (actionDest) {
+              const idx = await this._fn.FPDFDest_GetDestPageIndex(this._handle, actionDest);
+              if (idx >= 0) destPageIndex = idx;
+            }
+          }
+          if (destPageIndex === null) {
+            const dest = await this._fn.FPDFLink_GetDest(this._handle, link);
+            if (dest) {
+              const idx = await this._fn.FPDFDest_GetDestPageIndex(this._handle, dest);
+              if (idx >= 0) destPageIndex = idx;
+            }
+          }
+          links.push({ rect, uri, destPageIndex });
+        }
+        return links;
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  /** Extract metadata for all annotations on page `index`. */
+  async getPageAnnotations(index: number): Promise<PdfAnnotationInfo[]> {
+    return this._runDocOp("getPageAnnotations", async () => {
+      const page = await this._loadPageUnlocked(index, "getPageAnnotations");
+      try {
+        const count = await this._fn.FPDFPage_GetAnnotCount(page);
+        if (count <= 0) return [];
+        const result: PdfAnnotationInfo[] = [];
+        for (let i = 0; i < count; i++) {
+          const annot = await this._fn.FPDFPage_GetAnnot(page, i);
+          if (!annot) continue;
+          try {
+            const subtype = await this._fn.FPDFAnnot_GetSubtype(annot);
+            const fsRect = new FS_RECTF();
+            const hasRect = await this._fn.FPDFAnnot_GetRect(annot, byref(fsRect));
+            const rect: PdfRect | null = hasRect
+              ? { left: fsRect.left, bottom: fsRect.bottom, right: fsRect.right, top: fsRect.top }
+              : null;
+            const contents = await readUtf16Async((buf, len) =>
+              this._fn.FPDFAnnot_GetStringValue(annot, "Contents", buf, len),
+            );
+            const author = await readUtf16Async((buf, len) =>
+              this._fn.FPDFAnnot_GetStringValue(annot, "T", buf, len),
+            );
+            const name = await readUtf16Async((buf, len) =>
+              this._fn.FPDFAnnot_GetStringValue(annot, "NM", buf, len),
+            );
+            const flags = await this._fn.FPDFAnnot_GetFlags(annot);
+            result.push({
+              index: i,
+              subtype,
+              subtypeName: ANNOT_SUBTYPE_NAMES[subtype] ?? `Subtype(${subtype})`,
+              rect,
+              contents,
+              author,
+              name,
+              flags,
+            });
+          } finally {
+            await this._fn.FPDFPage_CloseAnnot(annot);
+          }
+        }
+        return result;
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  /** Count top-level page objects on page `index`. */
+  async getPageObjectCount(index: number): Promise<number> {
+    return this._runDocOp("getPageObjectCount", async () => {
+      const page = await this._loadPageUnlocked(index, "getPageObjectCount");
+      try {
+        return Math.max(0, await this._fn.FPDFPage_CountObjects(page));
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  /**
+   * Extract all embedded images on page `index` (recursing into Form XObjects up to `maxDepth`,
+   * default `2`) on PDFium's dedicated `Executor` thread.
+   */
+  async extractPageImages(
+    index: number,
+    options: ExtractImageOptions = {},
+  ): Promise<PdfExtractedImage[]> {
+    return this._runDocOp("extractPageImages", async () => {
+      const page = await this._loadPageUnlocked(index, "extractPageImages");
+      const maxDepth = options.maxDepth ?? 2;
+      const preferRaw = options.preferRaw ?? true;
+      const rendered = options.rendered ?? false;
+      const extracted: PdfExtractedImage[] = [];
+
+      const visit = async (obj: FPDF_PAGEOBJECT | null, depth: number): Promise<void> => {
+        if (!obj) return;
+        const type = await this._fn.FPDFPageObj_GetType(obj);
+        if (type === FPDF_PAGEOBJ_IMAGE) {
+          const filterCount = await this._fn.FPDFImageObj_GetImageFilterCount(obj);
+          const filters: string[] = [];
+          for (let f = 0; f < filterCount; f++) {
+            const fname = await readByteStringAsync((buf, len) =>
+              this._fn.FPDFImageObj_GetImageFilter(obj, f, buf, len),
+            );
+            if (fname) filters.push(fname);
+          }
+
+          const meta = new FPDF_IMAGEOBJ_METADATA();
+          const hasMeta = await this._fn.FPDFImageObj_GetImageMetadata(obj, page, byref(meta));
+          const l = new c_float(0);
+          const b = new c_float(0);
+          const r = new c_float(0);
+          const t = new c_float(0);
+          const hasBounds = await this._fn.FPDFPageObj_GetBounds(
+            obj,
+            byref(l),
+            byref(b),
+            byref(r),
+            byref(t),
+          );
+          const bounds: PdfRect | null = hasBounds
+            ? { left: l.value, bottom: b.value, right: r.value, top: t.value }
+            : null;
+
+          if (preferRaw && !rendered && filters.length === 1) {
+            const singleFilter = filters[0]!;
+            if (singleFilter === "DCTDecode" || singleFilter === "JPXDecode") {
+              const rawData = await readBinaryAsync((buf, len) =>
+                this._fn.FPDFImageObj_GetImageDataRaw(obj, buf, len),
+              );
+              if (rawData.length > 0) {
+                extracted.push({
+                  index: extracted.length,
+                  format: singleFilter === "DCTDecode" ? "jpg" : "jp2",
+                  data: rawData,
+                  width: hasMeta ? meta.width : 0,
+                  height: hasMeta ? meta.height : 0,
+                  filters,
+                  bounds,
+                });
+                return;
+              }
+            }
+          }
+
+          const bmp = rendered
+            ? await this._fn.FPDFImageObj_GetRenderedBitmap(this._handle, page, obj)
+            : await this._fn.FPDFImageObj_GetBitmap(obj);
+          if (!bmp) return;
+          try {
+            const w = await this._fn.FPDFBitmap_GetWidth(bmp);
+            const h = await this._fn.FPDFBitmap_GetHeight(bmp);
+            const stride = await this._fn.FPDFBitmap_GetStride(bmp);
+            const fmt = await this._fn.FPDFBitmap_GetFormat(bmp);
+            const ptr = await this._fn.FPDFBitmap_GetBuffer(bmp);
+            if (ptr && w > 0 && h > 0 && stride > 0) {
+              const rawBytes = Buffer.allocUnsafe(stride * h);
+              memmove(rawBytes, ptr, rawBytes.length);
+              const decoded = decodeNativePdfiumBitmapBuffer(rawBytes, w, h, stride, fmt);
+              extracted.push({
+                index: extracted.length,
+                format: "png",
+                data: decoded.toPng(),
+                width: decoded.width,
+                height: decoded.height,
+                filters,
+                bounds,
+              });
+            }
+          } finally {
+            await this._fn.FPDFBitmap_Destroy(bmp);
+          }
+          return;
+        }
+        if (type === FPDF_PAGEOBJ_FORM && depth < maxDepth) {
+          const subCount = await this._fn.FPDFFormObj_CountObjects(obj);
+          for (let j = 0; j < subCount; j++) {
+            await visit(await this._fn.FPDFFormObj_GetObject(obj, j), depth + 1);
+          }
+        }
+      };
+
+      try {
+        const count = Math.max(0, await this._fn.FPDFPage_CountObjects(page));
+        for (let i = 0; i < count; i++) {
+          await visit(await this._fn.FPDFPage_GetObject(page, i), 0);
+        }
+        return extracted;
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
+  /** Flatten annotations and form fields on page `index` into page contents. */
+  async flattenPage(
+    index: number,
+    usage: "flat" | "print" = "flat",
+  ): Promise<PdfFlattenResult> {
+    return this._runDocOp("flattenPage", async () => {
+      const page = await this._loadPageUnlocked(index, "flattenPage");
+      try {
+        const code = await this._fn.FPDFPage_Flatten(
+          page,
+          usage === "print" ? FLAT_PRINT : FLAT_NORMALDISPLAY,
+        );
+        if (code === FLATTEN_SUCCESS) return "success";
+        if (code === FLATTEN_NOTHINGTODO) return "nothingToDo";
+        return "fail";
+      } finally {
+        await this._fn.FPDF_ClosePage(page);
+      }
+    });
+  }
+
   /**
    * Render page `index` off the event loop on PDFium's dedicated `Executor` thread,
-   * returning a detached `PdfBitmap`.
+   * returning a detached `PdfBitmap`. Supports `crop`, `colorScheme`, and `matrix`/`clipRect`.
    */
   async renderPage(index: number, options: RenderPageOptions = {}): Promise<PdfBitmap> {
+    if (options.colorScheme && options.matrix) {
+      throw createArgumentError("colorScheme cannot be combined with a custom matrix", "renderPage");
+    }
     return this._runDocOp("renderPage", async () => {
       const page = await this._fn.FPDF_LoadPage(this._handle, index);
       if (!page) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), `FPDF_LoadPage(${index})`);
       }
+      const pageW = await this._fn.FPDF_GetPageWidthF(page);
+      const pageH = await this._fn.FPDF_GetPageHeightF(page);
+      const format: PdfBitmapFormat = options.format ?? "RGBA";
+      const geom = computeRenderGeometry(pageW, pageH, options);
+      const { width, height, startX, startY, sizeX, sizeY, rotateCode } = geom;
+      const spec = pdfiumBitmapSpec(format);
+      let flags = buildRenderFlags(options);
+      if (spec.useReverseByteOrder) flags |= FPDF_REVERSE_BYTE_ORDER;
+
       const shouldRenderForm = options.renderForm ?? (options.annotations ?? true);
+      const formRect = shouldRenderForm
+        ? options.matrix
+          ? extractAxisAlignedFormRect(options.matrix, options.clipRect, width, height, pageW, pageH)
+          : { startX, startY, sizeX, sizeY, rotateCode }
+        : null;
+
       let formHandle: FPDF_FORMHANDLE | null = null;
       try {
-        if (shouldRenderForm && !options.matrix) {
+        if (formRect) {
           formHandle = await this._ensureFormHandleUnlocked();
           if (formHandle) {
             await this._fn.FORM_OnAfterLoadPage(page, formHandle);
           }
         }
-        const pageW = await this._fn.FPDF_GetPageWidthF(page);
-        const pageH = await this._fn.FPDF_GetPageHeightF(page);
-        const format: PdfBitmapFormat = options.format ?? "RGBA";
-        const { width, height, rotateCode } = computeTargetDimensions(pageW, pageH, options);
-        const spec = pdfiumBitmapSpec(format);
-        let flags = buildRenderFlags(options);
-        if (spec.useReverseByteOrder) flags |= FPDF_REVERSE_BYTE_ORDER;
 
         const bmp = await this._fn.FPDFBitmap_CreateEx(width, height, spec.fpdfFormat, null, 0);
         if (!bmp) {
@@ -390,11 +928,64 @@ export class AsyncPdfDocument implements AsyncDisposable {
             clip.right = options.clipRect?.right ?? width;
             clip.bottom = options.clipRect?.bottom ?? height;
             await this._fn.FPDF_RenderPageBitmapWithMatrix(bmp, page, byref(m), byref(clip), flags);
-          } else {
-            await this._fn.FPDF_RenderPageBitmap(bmp, page, 0, 0, width, height, rotateCode, flags);
-            if (formHandle) {
-              await this._fn.FPDF_FFLDraw(formHandle, bmp, page, 0, 0, width, height, rotateCode, flags);
+          } else if (options.colorScheme) {
+            const cs = new FPDF_COLORSCHEME();
+            cs.path_fill_color = BigInt(options.colorScheme.pathFill >>> 0);
+            cs.path_stroke_color = BigInt(options.colorScheme.pathStroke >>> 0);
+            cs.text_fill_color = BigInt(options.colorScheme.textFill >>> 0);
+            cs.text_stroke_color = BigInt(options.colorScheme.textStroke >>> 0);
+            const pause = new IFSDK_PAUSE();
+            pause.version = 1;
+            try {
+              let status = await this._fn.FPDF_RenderPageBitmapWithColorScheme_Start(
+                bmp,
+                page,
+                startX,
+                startY,
+                sizeX,
+                sizeY,
+                rotateCode,
+                flags,
+                byref(cs),
+                byref(pause),
+              );
+              while (status === FPDF_RENDER_TOBECONTINUED) {
+                status = await this._fn.FPDF_RenderPage_Continue(page, byref(pause));
+              }
+              if (status === FPDF_RENDER_FAILED) {
+                throw createPdfiumError(
+                  await this._fn.FPDF_GetLastError(),
+                  "FPDF_RenderPageBitmapWithColorScheme_Start",
+                );
+              }
+            } finally {
+              await this._fn.FPDF_RenderPage_Close(page);
             }
+          } else {
+            await this._fn.FPDF_RenderPageBitmap(
+              bmp,
+              page,
+              startX,
+              startY,
+              sizeX,
+              sizeY,
+              rotateCode,
+              flags,
+            );
+          }
+
+          if (formHandle && formRect) {
+            await this._fn.FPDF_FFLDraw(
+              formHandle,
+              bmp,
+              page,
+              formRect.startX,
+              formRect.startY,
+              formRect.sizeX,
+              formRect.sizeY,
+              formRect.rotateCode,
+              flags,
+            );
           }
 
           const stride = await this._fn.FPDFBitmap_GetStride(bmp);
@@ -516,6 +1107,17 @@ export class AsyncPdfDocument implements AsyncDisposable {
     });
   }
 
+  /** Create and insert a new blank page (`width` × `height` in PDF points) at `index`. */
+  async newPage(index: number, width: number, height: number): Promise<void> {
+    return this._runDocOp("newPage", async () => {
+      const page = await this._fn.FPDFPage_New(this._handle, index, width, height);
+      if (!page) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFPage_New");
+      }
+      await this._fn.FPDF_ClosePage(page);
+    });
+  }
+
   /**
    * Import pages from another `AsyncPdfDocument` belonging to the same `AsyncPdfium` runtime.
    */
@@ -530,9 +1132,94 @@ export class AsyncPdfDocument implements AsyncDisposable {
     });
   }
 
+  /** Import pages from `source` by explicit 0-based `pageIndices` array (`FPDF_ImportPagesByIndex`). */
+  async importPagesByIndex(
+    source: AsyncPdfDocument,
+    pageIndices: readonly number[],
+    insertIndex?: number,
+  ): Promise<void> {
+    return this._runDocOp("importPagesByIndex", async () => {
+      source._assertOpen("importPagesByIndex(source)");
+      if (pageIndices.length === 0) return;
+      const srcCount = Math.max(0, await this._fn.FPDF_GetPageCount(source.rawHandle));
+      const idxBuf = Buffer.allocUnsafe(pageIndices.length * 4);
+      for (let i = 0; i < pageIndices.length; i++) {
+        const p = pageIndices[i]!;
+        if (!Number.isInteger(p) || p < 0 || p >= srcCount) {
+          throw createArgumentError(
+            `Source page index ${p} out of bounds (pageCount=${srcCount})`,
+            "importPagesByIndex",
+          );
+        }
+        idxBuf.writeInt32LE(p, i * 4);
+      }
+      const destIdx = insertIndex ?? Math.max(0, await this._fn.FPDF_GetPageCount(this._handle));
+      const ok = await this._fn.FPDF_ImportPagesByIndex(
+        this._handle,
+        source.rawHandle,
+        idxBuf,
+        pageIndices.length,
+        destIdx,
+      );
+      if (!ok) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_ImportPagesByIndex");
+      }
+    });
+  }
+
+  /**
+   * Create a new N-up imposed `AsyncPdfDocument` placing `cols × rows` pages from this document
+   * onto each output sheet (`FPDF_ImportNPagesToOne`).
+   */
+  async importNPagesToOne(options: NUpOptions): Promise<AsyncPdfDocument> {
+    return this._runDocOp("importNPagesToOne", async () => {
+      const { outputWidth, outputHeight, cols, rows } = options;
+      if (
+        !Number.isFinite(outputWidth) ||
+        outputWidth <= 0 ||
+        !Number.isFinite(outputHeight) ||
+        outputHeight <= 0
+      ) {
+        throw createArgumentError(
+          `Invalid N-up output dimensions: ${outputWidth}x${outputHeight}`,
+          "importNPagesToOne",
+        );
+      }
+      if (!Number.isInteger(cols) || cols < 1 || !Number.isInteger(rows) || rows < 1) {
+        throw createArgumentError(`Invalid N-up grid: ${cols}x${rows}`, "importNPagesToOne");
+      }
+      const newHandle = await this._fn.FPDF_ImportNPagesToOne(
+        this._handle,
+        outputWidth,
+        outputHeight,
+        cols,
+        rows,
+      );
+      if (!newHandle) {
+        throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_ImportNPagesToOne");
+      }
+      return this._registerDoc(newHandle);
+    });
+  }
+
+  /** Copy PDF viewer preferences dictionary from `source` into this document. */
+  async copyViewerPreferences(source: AsyncPdfDocument): Promise<boolean> {
+    return this._runDocOp("copyViewerPreferences", async () => {
+      source._assertOpen("copyViewerPreferences(source)");
+      return (await this._fn.FPDF_CopyViewerPreferences(this._handle, source.rawHandle)) !== 0;
+    });
+  }
+
   /** Delete page at 0-based `index` on the dedicated `Executor` thread. */
   async deletePage(index: number): Promise<void> {
     return this._runDocOp("deletePage", async () => {
+      const count = Math.max(0, await this._fn.FPDF_GetPageCount(this._handle));
+      if (!Number.isInteger(index) || index < 0 || index >= count) {
+        throw createArgumentError(
+          `Page index ${index} out of bounds for deletePage (pageCount=${count})`,
+          "deletePage",
+        );
+      }
       await this._fn.FPDFPage_Delete(this._handle, index);
     });
   }
@@ -599,13 +1286,17 @@ export class AsyncPdfDocument implements AsyncDisposable {
     if (this._closed) return;
     this._closed = true;
     this._onClose(this);
-    if (this._formHandle) {
-      const fh = this._formHandle;
-      this._formHandle = null;
-      await this._fn.FPDFDOC_ExitFormFillEnvironment(fh);
+    try {
+      if (this._formHandle) {
+        const fh = this._formHandle;
+        this._formHandle = null;
+        await this._fn.FPDFDOC_ExitFormFillEnvironment(fh);
+      }
+      await this._fn.FPDF_CloseDocument(this._handle);
+    } finally {
+      this._onRelease?.();
+      this._pinned.clear();
     }
-    await this._fn.FPDF_CloseDocument(this._handle);
-    this._pinned.clear();
   }
 
   async close(): Promise<void> {
@@ -622,14 +1313,16 @@ export class AsyncPdfDocument implements AsyncDisposable {
  * Dedicated-thread asynchronous PDFium runtime powered by `node-ctypes`'s `Executor`.
  *
  * Isolates **all** PDFium initialization, rendering, text extraction, signature inspection,
- * saving, and teardown onto a single persistent OS worker thread — eliminating event-loop
- * stalls in HTTP servers and Electron apps while upholding PDFium's single-thread invariant.
+ * image extraction, streaming reads, saving, and teardown onto a single persistent OS worker thread —
+ * eliminating event-loop stalls in HTTP servers and Electron apps while upholding PDFium's
+ * single-thread invariant.
  */
 export class AsyncPdfium implements AsyncDisposable {
   private readonly _raw: LibraryBindings;
   private readonly _executor: Executor;
   private readonly _fn: ExecutorBindings;
   private readonly _docs = new Set<AsyncPdfDocument>();
+  private readonly _pinned = new Set<unknown>();
   // FIFO promise chain serializing multi-step native transactions on this PDFium runtime
   private _opQueue: Promise<unknown> = Promise.resolve();
   readonly libraryPath: string | null;
@@ -640,11 +1333,15 @@ export class AsyncPdfium implements AsyncDisposable {
     executor: Executor,
     fn: ExecutorBindings,
     libraryPath: string | null,
+    pinnedExtra?: readonly unknown[],
   ) {
     this._raw = raw;
     this._executor = executor;
     this._fn = fn;
     this.libraryPath = libraryPath;
+    if (pinnedExtra) {
+      for (const item of pinnedExtra) this._pinned.add(item);
+    }
   }
 
   private readonly _runExclusive = <T>(task: () => Promise<T>): Promise<T> => {
@@ -655,6 +1352,26 @@ export class AsyncPdfium implements AsyncDisposable {
       () => undefined,
     );
     return next;
+  };
+
+  private readonly _registerDoc = (
+    handle: FPDF_DOCUMENT,
+    sourceBuffer: Buffer | null = null,
+    pinnedExtra?: readonly unknown[],
+    onRelease?: () => void,
+  ): AsyncPdfDocument => {
+    const doc = new AsyncPdfDocument(
+      this._fn,
+      handle,
+      sourceBuffer,
+      this._runExclusive,
+      (d) => this._docs.delete(d),
+      (h) => this._registerDoc(h),
+      pinnedExtra,
+      onRelease,
+    );
+    this._docs.add(doc);
+    return doc;
   };
 
   get closed(): boolean {
@@ -694,10 +1411,22 @@ export class AsyncPdfium implements AsyncDisposable {
     const executor = new Executor({ name: options.executorName ?? "pdfium" });
     const fn = raw.on(executor);
 
+    const pinnedExtra: unknown[] = [];
     try {
       const config = new FPDF_LIBRARY_CONFIG();
       config.version = options.rendererType !== undefined ? 4 : 2;
-      config.m_pUserFontPaths = null;
+      if (options.userFontPaths && options.userFontPaths.length > 0) {
+        const ArrType = ARRAY(c_char_p, options.userFontPaths.length + 1);
+        const arr = new ArrType();
+        for (let i = 0; i < options.userFontPaths.length; i++) {
+          arr[i] = options.userFontPaths[i]!;
+        }
+        arr[options.userFontPaths.length] = null;
+        pinnedExtra.push(arr);
+        config.m_pUserFontPaths = arr;
+      } else {
+        config.m_pUserFontPaths = null;
+      }
       config.m_pIsolate = null;
       config.m_v8EmbedderSlot = 0;
       if (options.rendererType !== undefined) {
@@ -705,7 +1434,7 @@ export class AsyncPdfium implements AsyncDisposable {
         config.m_RendererType = options.rendererType;
       }
       await fn.FPDF_InitLibraryWithConfig(byref(config));
-      return new AsyncPdfium(raw, executor, fn, resolved);
+      return new AsyncPdfium(raw, executor, fn, resolved, pinnedExtra);
     } catch (err) {
       executor.close();
       raw.close();
@@ -743,16 +1472,70 @@ export class AsyncPdfium implements AsyncDisposable {
       if (!handle) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_LoadMemDocument64");
       }
-      const doc = new AsyncPdfDocument(this._fn, handle, buf, this._runExclusive, (d) =>
-        this._docs.delete(d),
-      );
-      this._docs.add(doc);
-      return doc;
+      return this._registerDoc(handle, buf);
     });
   }
 
+  /**
+   * Open a PDF document using a random-access {@link PdfCustomSource} (`FPDF_LoadCustomDocument`)
+   * bridged safely across the dedicated `Executor` thread via `threadSafeCallback`.
+   */
+  async openCustom(
+    source: PdfCustomSource,
+    options: OpenDocumentOptions = {},
+  ): Promise<AsyncPdfDocument> {
+    this._assertOpen("openCustom");
+    return this._runExclusive(async () => {
+      this._assertOpen("openCustom");
+      const fileAccess = createManagedFileAccess(source, {
+        threadSafe: true,
+        operation: "openCustom",
+      });
+      let handle: FPDF_DOCUMENT | null;
+      try {
+        handle = await this._fn.FPDF_LoadCustomDocument(
+          byref(fileAccess.struct),
+          options.password ?? null,
+        );
+      } catch (err) {
+        fileAccess.release();
+        throw err;
+      }
+      if (!handle) {
+        const err = createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_LoadCustomDocument");
+        fileAccess.release();
+        throw err;
+      }
+      return this._registerDoc(handle, null, [fileAccess.struct], () => fileAccess.release());
+    });
+  }
+
+  /**
+   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadCustomDocument` backed
+   * by an OS file descriptor), avoiding loading huge PDFs into memory.
+   */
+  async openFileStream(
+    filePath: string,
+    options: OpenDocumentOptions = {},
+  ): Promise<AsyncPdfDocument> {
+    this._assertOpen("openFileStream");
+    const source = createFileStreamSource(filePath);
+    try {
+      return await this.openCustom(source, options);
+    } catch (err) {
+      source.close?.();
+      throw err;
+    }
+  }
+
+  /**
+   * Open a PDF file from disk. Pass `{ streaming: true }` to use {@link openFileStream}.
+   */
   async openFile(filePath: string, options: OpenDocumentOptions = {}): Promise<AsyncPdfDocument> {
     this._assertOpen("openFile");
+    if (options.streaming) {
+      return this.openFileStream(filePath, options);
+    }
     const buf = await fs.readFile(filePath);
     return this.openDocument(buf, options);
   }
@@ -765,11 +1548,7 @@ export class AsyncPdfium implements AsyncDisposable {
       if (!handle) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_CreateNewDocument");
       }
-      const doc = new AsyncPdfDocument(this._fn, handle, null, this._runExclusive, (d) =>
-        this._docs.delete(d),
-      );
-      this._docs.add(doc);
-      return doc;
+      return this._registerDoc(handle, null);
     });
   }
 
@@ -790,6 +1569,7 @@ export class AsyncPdfium implements AsyncDisposable {
       try {
         await this._fn.FPDF_DestroyLibrary();
       } finally {
+        this._pinned.clear();
         this._executor.close();
         this._raw.close();
       }

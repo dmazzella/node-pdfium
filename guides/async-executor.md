@@ -8,8 +8,8 @@ Google PDFium is **single-threaded**: calling PDFium simultaneously from multipl
 
 1. A single persistent OS worker thread (`new Executor({ name: "pdfium" })`) is created when `AsyncPdfium.create()` runs.
 2. `FPDF_InitLibraryWithConfig` runs on that dedicated thread.
-3. Every `AsyncPdfDocument` call (`renderPage`, `extractText`, `searchPage`, `getMetadata`, `getBookmarks`, `getSignatures`, `importPages`, `save`, `close`) executes through `raw.on(executor)` in strict FIFO order on **that same thread**.
-4. `doc.save()` uses `node-ctypes`'s `threadSafeCallback` for `FPDF_FILEWRITE.WriteBlock`, marshaling written PDF chunks back to JavaScript cleanly without blocking the event loop.
+3. Every `AsyncPdfDocument` call (`renderPage`, `extractText`, `searchPage`, `extractPageImages`, `getMetadata`, `getBookmarks`, `getAttachments`, `getPageLinks`, `getPageAnnotations`, `getSignatures`, `getPageSignatureWidgets`, `importPages`, `importPagesByIndex`, `importNPagesToOne`, `flattenPage`, `save`, `close`) executes through `raw.on(executor)` in strict FIFO order on **that same thread**.
+4. Both streaming input (`openFileStream()` / `openCustom()` for `FPDF_FILEACCESS.m_GetBlock`) and `doc.save()` (`FPDF_FILEWRITE.WriteBlock`) use `node-ctypes`'s `threadSafeCallback`, marshaling random-access reads and written PDF chunks cleanly across the `Executor` boundary without blocking the event loop.
 5. `FPDF_DestroyLibrary` runs on that same thread before the `Executor` is shut down.
 
 ## Usage Pattern

@@ -10,13 +10,24 @@ import { createLifecycleError } from "./errors.ts";
  */
 export abstract class OwnedHandle implements Disposable {
   private _closed = false;
-  private readonly _parent: OwnedHandle | undefined;
+  private _parent: OwnedHandle | undefined;
   private readonly _children = new Set<OwnedHandle>();
 
   constructor(parent?: OwnedHandle) {
     this._parent = parent;
     if (parent !== undefined) {
       parent._registerChild(this);
+    }
+  }
+
+  /** @internal Re-associate this handle with a new parent in the ownership tree. */
+  protected reparent(newParent: OwnedHandle | undefined): void {
+    this.assertOpen("reparent");
+    if (this._parent === newParent) return;
+    this._parent?._unregisterChild(this);
+    this._parent = newParent;
+    if (newParent !== undefined) {
+      newParent._registerChild(this);
     }
   }
 

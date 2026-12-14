@@ -9,6 +9,24 @@ export interface PdfRect {
   readonly top: number;
 }
 
+/** Margins to crop from each edge of a page during rendering, in PDF points (1/72 inch). */
+export interface PdfCrop {
+  readonly left?: number;
+  readonly bottom?: number;
+  readonly right?: number;
+  readonly top?: number;
+}
+
+/** All page boundary boxes queried on a PDF page. */
+export interface PdfPageBoxes {
+  readonly mediaBox: PdfRect | null;
+  readonly cropBox: PdfRect | null;
+  readonly bleedBox: PdfRect | null;
+  readonly trimBox: PdfRect | null;
+  readonly artBox: PdfRect | null;
+  readonly boundingBox: PdfRect | null;
+}
+
 /** Width and height in PDF points (1/72 inch). */
 export interface PdfSize {
   readonly width: number;
@@ -24,14 +42,59 @@ export interface PdfPoint {
 /** Clockwise rotation angle in degrees. */
 export type PdfRotation = 0 | 90 | 180 | 270;
 
-/** 2D affine transformation matrix `[a, b, c, d, e, f]` matching `FS_MATRIX`. */
-export interface PdfMatrix {
+/** Plain 2D affine transformation matrix `[a, b, c, d, e, f]` matching `FS_MATRIX`. */
+export interface PdfMatrixLike {
   readonly a: number;
   readonly b: number;
   readonly c: number;
   readonly d: number;
   readonly e: number;
   readonly f: number;
+}
+
+/** RGBA color tuple with 8-bit channels (`0..255`). */
+export interface PdfRgbaColor {
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+  readonly a: number;
+}
+
+/**
+ * Custom color substitution scheme for progressive rendering (`FPDF_COLORSCHEME`).
+ *
+ * Each value is a 32-bit ARGB color (`0xAARRGGBB`, e.g. `0xFFE8EAED` for light text on dark mode).
+ */
+export interface PdfColorScheme {
+  /** Fill color for vector paths (`0xAARRGGBB`). */
+  readonly pathFill: number;
+  /** Stroke color for vector paths (`0xAARRGGBB`). */
+  readonly pathStroke: number;
+  /** Fill color for text glyphs (`0xAARRGGBB`). */
+  readonly textFill: number;
+  /** Stroke color for text glyphs (`0xAARRGGBB`). */
+  readonly textStroke: number;
+}
+
+/**
+ * Random-access byte source for streaming PDFs via `FPDF_LoadCustomDocument` without loading the
+ * entire file into memory.
+ */
+export interface PdfCustomSource {
+  /** Total byte length of the PDF stream. */
+  readonly length: number;
+  /**
+   * Read `size` bytes starting at `offset`.
+   *
+   * Implementations may either:
+   * - write into `target` (`target.length === size`) and return the byte count written (or `true`), OR
+   * - return a `Buffer`/`Uint8Array` of at least `size` bytes.
+   *
+   * Returning `false` or a count `< size` signals a read error to PDFium.
+   */
+  read(offset: number, size: number, target: Buffer): number | Buffer | Uint8Array | boolean;
+  /** Optional cleanup hook called after `FPDF_CloseDocument()` completes. */
+  close?(): void;
 }
 
 /** Options for initializing `PdfiumLibrary` or `AsyncPdfium`. */
@@ -46,6 +109,11 @@ export interface PdfiumInitOptions extends ResolveBinaryOptions {
 export interface OpenDocumentOptions {
   /** Optional UTF-8 password for encrypted PDFs. */
   password?: string;
+  /**
+   * When used with `openFile()`, stream random-access chunks from disk via `FPDF_LoadCustomDocument`
+   * instead of reading the entire file into a single `Buffer` upfront (default `false`).
+   */
+  streaming?: boolean;
 }
 
 /** Options for rendering a PDF page to a bitmap. */
@@ -60,6 +128,11 @@ export interface RenderPageOptions {
   height?: number;
   /** Clockwise rotation applied during rendering (default `0`). */
   rotation?: PdfRotation;
+  /**
+   * Page margins to trim (in PDF points, in unrotated page coordinates) before scaling & rotation.
+   * Accepts either `{ left?, bottom?, right?, top? }` or a 4-tuple `[left, bottom, right, top]`.
+   */
+  crop?: PdfCrop | readonly [left: number, bottom: number, right: number, top: number];
   /** Output pixel format (default `"RGBA"`). */
   format?: PdfBitmapFormat;
   /**
@@ -67,6 +140,11 @@ export interface RenderPageOptions {
    * Pass `0x00000000` for a transparent background (requires `"RGBA"` or `"BGRA"`).
    */
   background?: number;
+  /**
+   * Optional color substitution scheme (e.g. dark mode / high-contrast rendering) using
+   * `FPDF_RenderPageBitmapWithColorScheme_Start`. Incompatible with custom `matrix`.
+   */
+  colorScheme?: PdfColorScheme;
   /** Render annotations (default `true`). */
   annotations?: boolean;
   /**
@@ -91,7 +169,7 @@ export interface RenderPageOptions {
   /** Additional raw `FPDF_*` render flag bits OR-ed with the boolean options above. */
   rawFlags?: number;
   /** Optional explicit 2D affine matrix (uses `FPDF_RenderPageBitmapWithMatrix` when provided). */
-  matrix?: PdfMatrix;
+  matrix?: PdfMatrixLike;
   /** Optional clipping rect in device pixels (used with `matrix`). */
   clipRect?: PdfRect;
 }
@@ -151,6 +229,14 @@ export interface PdfAttachment {
   readonly index: number;
   readonly name: string;
   readonly data: Buffer;
+  readonly description?: string;
+  readonly subtype?: string;
+}
+
+/** Options when adding a new embedded file attachment to a PDF document. */
+export interface AddAttachmentOptions {
+  /** Optional human-readable attachment description (`/Desc`). */
+  description?: string;
 }
 
 /** PDF digital signature dictionary metadata & raw CMS/PKCS#7 payload. */
@@ -195,6 +281,75 @@ export interface PdfAnnotationInfo {
   readonly author: string;
   readonly name: string;
   readonly flags: number;
+}
+
+/** High-level page object kind matching `FPDF_PAGEOBJ_*`. */
+export type PdfPageObjectType = "unknown" | "text" | "path" | "image" | "shading" | "form";
+
+/** Options for traversing objects on a `PdfPage`. */
+export interface GetPageObjectsOptions {
+  /** Only return objects matching these types. */
+  filter?: readonly PdfPageObjectType[];
+  /** Maximum Form XObject recursion depth (`0` = top-level only, default `2`). */
+  maxDepth?: number;
+}
+
+/** Metadata returned by `PdfImage.getMetadata()` (`FPDF_IMAGEOBJ_METADATA`). */
+export interface PdfImageMetadata {
+  readonly width: number;
+  readonly height: number;
+  readonly horizontalDpi: number;
+  readonly verticalDpi: number;
+  readonly bitsPerPixel: number;
+  readonly colorspace: number;
+  readonly colorspaceName: string;
+  readonly markedContentId: number;
+}
+
+/** Options for smart image extraction (`PdfImage.extract()` / `AsyncPdfDocument.extractPageImages()`). */
+export interface ExtractImageOptions {
+  /**
+   * When `true` (default), return unmodified raw JPEG (`"jpg"`) or JPEG 2000 (`"jp2"`) bytes if the
+   * image uses a single `DCTDecode` or `JPXDecode` filter; otherwise encode as PNG (`"png"`).
+   */
+  preferRaw?: boolean;
+  /**
+   * When `true`, extract the page-rendered image (applying masks, color spaces, and filters) via
+   * `FPDFImageObj_GetRenderedBitmap` instead of the raw image bitmap. Implies PNG output.
+   */
+  rendered?: boolean;
+  /** Maximum Form XObject recursion depth when extracting across a page (default `2`). */
+  maxDepth?: number;
+}
+
+/** Self-contained extracted image payload. */
+export interface PdfExtractedImage {
+  /** Zero-based index among extracted images on the page. */
+  readonly index: number;
+  /** Output container format (`"jpg"` for raw DCTDecode, `"jp2"` for raw JPXDecode, `"png"` otherwise). */
+  readonly format: "jpg" | "jp2" | "png";
+  /** Encoded image bytes ready to write to disk. */
+  readonly data: Buffer;
+  /** Image width in pixels (when available). */
+  readonly width: number;
+  /** Image height in pixels (when available). */
+  readonly height: number;
+  /** PDF stream filters attached to the image XObject (e.g. `["DCTDecode"]`, `["FlateDecode"]`). */
+  readonly filters: readonly string[];
+  /** Page-space bounding box of this image object, if available. */
+  readonly bounds: PdfRect | null;
+}
+
+/** Options for N-up page imposition (`importNPagesToOne`). */
+export interface NUpOptions {
+  /** Output page width in PDF points (e.g. `595` for A4 portrait, `842` for A4 landscape). */
+  outputWidth: number;
+  /** Output page height in PDF points (e.g. `842` for A4 portrait, `595` for A4 landscape). */
+  outputHeight: number;
+  /** Number of input pages placed horizontally per output sheet (`>= 1`). */
+  cols: number;
+  /** Number of input pages placed vertically per output sheet (`>= 1`). */
+  rows: number;
 }
 
 /** Result of `PdfPage.flatten()`. */

@@ -5,13 +5,15 @@
 [![CI](https://github.com/dmazzella/node-pdfium/actions/workflows/ci.yml/badge.svg)](https://github.com/dmazzella/node-pdfium/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Typed, memory-safe **Google PDFium** bindings and dedicated-thread **Executor** API for Node.js, powered by [`node-ctypes`](https://github.com/dmazzella/node-ctypes) and auto-generated from all 22 official Chromium PDFium C headers via [`@node-ctypes/ctypesgen`](https://github.com/dmazzella/node-ctypesgen).
+Typed, memory-safe **Google PDFium** bindings, dedicated-thread **Executor** API, and CLI for Node.js, powered by [`node-ctypes`](https://github.com/dmazzella/node-ctypes) and auto-generated from all 22 official Chromium PDFium C headers via [`@node-ctypes/ctypesgen`](https://github.com/dmazzella/node-ctypesgen).
 
 - **Full PDFium API surface (`@node-ctypes/pdfium/raw`)**: all **469+ C functions**, **429+ constants/macros**, and **51 structs/opaque handles** auto-generated from official `fpdf*.h` headers with full JSDoc — portable across Linux, macOS, and Windows via `c_ulong`/`c_long`/`c_size_t`.
-- **Single-thread `Executor` isolation (`AsyncPdfium`)**: PDFium is not thread-safe. `AsyncPdfium` pins all native initialization, rendering, text extraction, signature inspection, and `FPDF_SaveAsCopy` (`threadSafeCallback`) calls onto one persistent `node-ctypes` `Executor` worker thread — keeping the Node.js / Electron event loop completely responsive without `worker_threads` IPC copies.
-- **AcroForm & visual digital signatures**: renders interactive form fields and `/Subtype /Widget` PAdES signature appearances by default (`FPDF_FFLDraw` / `renderForm`), inspects cryptographic `/Contents`/`/ByteRange` signatures (`doc.getSignatures()`), and locates visual signature rectangles (`doc.getPageSignatureWidgets(pageIndex)`).
-- **Deterministic lifetime safety**: parent → child ownership tree (`PdfiumLibrary` → `PdfDocument` → `PdfPage` → `PdfTextPage`) with `Symbol.dispose` / `Symbol.asyncDispose` (`using` / `await using`), strong source-buffer pinning for `FPDF_LoadMemDocument64`, and structured `PdfiumError` exceptions on closed handles.
-- **Zero extra runtime dependencies**: only `node-ctypes`. Includes a built-in pure-Node PNG encoder (`bitmap.toPng()`) and a zero-dependency `bblanchon/pdfium-binaries` `.tgz` downloader (`postinstall` / `pdfium-download` / `ensurePdfiumBinary()`).
+- **Single-thread `Executor` isolation (`AsyncPdfium`)**: PDFium is not thread-safe. `AsyncPdfium` pins all native initialization, streaming file reads (`threadSafeCallback`), rendering, text extraction, image extraction, signature inspection, editing, and `FPDF_SaveAsCopy` onto one persistent `node-ctypes` `Executor` worker thread — keeping the Node.js / Electron event loop completely responsive without `worker_threads` IPC copies.
+- **Advanced rendering & AcroForm/PAdES signatures**: supports `dpi`/`scale`/`width`/`height`, `rotation`, margin `crop` across all 4 rotations, `colorScheme` (dark mode / high contrast via `FPDF_COLORSCHEME`), fluent `PdfMatrix` transforms, AcroForm & `/Subtype /Widget` signature appearances via `FPDF_FFLDraw` by default, cryptographic signature inspection (`doc.getSignatures()`), and visual signature widget discovery (`doc.getPageSignatureWidgets(pageIndex)`).
+- **Streaming random-access loading**: open huge PDFs without loading the entire file into RAM via `openFileStream(path)`, `openFile(path, { streaming: true })`, or `openCustom(source)` (`FPDF_LoadCustomDocument`), available in both Sync and Async runtimes.
+- **Page objects, image extraction/embedding & document editing**: `PdfObject` and `PdfImage` (recursive Form XObject traversal, raw JPEG/JP2 & PNG extraction, `loadJpeg()`, `setBitmap()`, `PdfMatrix` transforms), attachment read/write (`getAttachments` / `addAttachment` / `deleteAttachment`), page mutators (`setRotation`, `setMediaBox`/`setCropBox`, `flatten`), `importPagesByIndex`, and N-up imposition (`importNPagesToOne`).
+- **Deterministic lifetime safety**: parent → child ownership tree (`PdfiumLibrary` → `PdfDocument` → `PdfPage` → `PdfTextPage` / `PdfObject`) with `Symbol.dispose` / `Symbol.asyncDispose` (`using` / `await using`), strong buffer/callback pinning, and structured `PdfiumError` exceptions on closed handles.
+- **Built-in CLI (`pdfium`) & zero extra runtime dependencies**: only `node-ctypes`. Includes a pure-Node PNG/PPM encoder (`bitmap.toPng()`, `bitmap.toPpm()`), a zero-dependency `bblanchon/pdfium-binaries` `.tgz` downloader, and a full `pdfium` CLI (`info`, `render`, `text`, `search`, `toc`, `signatures`, `extract-images`, `attachments`, `arrange`, `tile`, `download`).
 - **Electron-ready**: verified in both default mode and mirror mode (`NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`), with native `process.resourcesPath` and `.asar` → `.asar.unpacked` resolution.
 
 ## Quick Start
@@ -30,20 +32,37 @@ During `npm install`, `postinstall` automatically populates `@node-ctypes/pdfium
 
 ```ts
 import fs from "node:fs";
-import { PdfiumLibrary } from "@node-ctypes/pdfium";
+import { PdfMatrix, PdfiumLibrary } from "@node-ctypes/pdfium";
 
 using pdfium = PdfiumLibrary.init();
-using doc = pdfium.openFile("invoice.pdf");
+using doc = pdfium.openFile("invoice.pdf", { streaming: true });
 
 console.log(`Pages: ${doc.pageCount}, Title: ${doc.getMetadata().title}`);
 
 using page = doc.getPage(0);
-const bitmap = page.render({ dpi: 150, format: "RGBA" });
+const bitmap = page.render({
+  dpi: 150,
+  format: "RGBA",
+  crop: { left: 20, bottom: 20, right: 20, top: 20 },
+});
 fs.writeFileSync("page-1.png", bitmap.toPng());
 
-const text = page.getText();
-const matches = page.search("Total", { matchCase: false });
-const signatures = doc.getSignatures();
+// Extract embedded images (lossless JPEG/JP2 or PNG fallback, recursing into Form XObjects)
+for (const img of page.getImages()) {
+  const extracted = img.extract();
+  fs.writeFileSync(`img-${extracted.index}.${extracted.format}`, extracted.data);
+}
+
+// Embed an image, attach a file, or create a 2x1 N-up document
+using draft = pdfium.createDocument();
+using blank = draft.newPage(0, 595, 842);
+const logo = draft.createImageObject();
+logo.loadJpeg(fs.readFileSync("logo.jpg"));
+logo.setImageMatrix(PdfMatrix.scale(120, 60).translate(40, 740));
+blank.insertObject(logo);
+blank.generateContent();
+draft.addAttachment("audit.json", Buffer.from('{"ok":true}'), { description: "Metadata" });
+draft.saveToFile("out.pdf", { fileVersion: 17 });
 ```
 
 ### 3. Dedicated-Thread Async API (HTTP servers, Electron apps)
@@ -52,30 +71,62 @@ const signatures = doc.getSignatures();
 import { AsyncPdfium } from "@node-ctypes/pdfium";
 
 await using pdfium = await AsyncPdfium.create();
-await using doc = await pdfium.openFile("contract.pdf");
+await using doc = await pdfium.openFileStream("contract.pdf");
 
 // Safe concurrent calls — serialized on PDFium's single dedicated OS thread,
 // never blocking the Node.js or Electron event loop.
-const [page0, page1, text0, signatures, widgets] = await Promise.all([
+const [page0, darkPage0, text0, images0, signatures, widgets] = await Promise.all([
   doc.renderPage(0, { dpi: 150 }), // renders AcroForm & signature appearances by default
-  doc.renderPage(1, { dpi: 150 }),
+  doc.renderPage(0, {
+    dpi: 150,
+    background: 0xff111827,
+    colorScheme: {
+      pathFill: 0xff38bdf8,
+      pathStroke: 0xff38bdf8,
+      textFill: 0xfff8fafc,
+      textStroke: 0xfff8fafc,
+    },
+  }),
   doc.extractText(0),
+  doc.extractPageImages(0),
   doc.getSignatures(),
   doc.getPageSignatureWidgets(0),
 ]);
 
 const pngBytes = page0.toPng();
-const savedPdf = await doc.save({ fileVersion: 17 });
+await using tiled = await doc.importNPagesToOne({
+  outputWidth: 842,
+  outputHeight: 595,
+  cols: 2,
+  rows: 1,
+});
+await tiled.saveToFile("2up.pdf", { fileVersion: 17 });
 ```
 
-### 4. Raw low-level escape hatch (`@node-ctypes/pdfium/raw`)
+### 4. Built-in CLI (`pdfium`)
+
+```bash
+npx pdfium info invoice.pdf --json
+npx pdfium render invoice.pdf -o ./pages --dpi 150 --pages 1-3 --crop 10,10,10,10
+npx pdfium text invoice.pdf --pages 1-2
+npx pdfium search invoice.pdf "Total" --case --json
+npx pdfium toc invoice.pdf
+npx pdfium signatures signed.pdf --json
+npx pdfium extract-images catalog.pdf -o ./images
+npx pdfium attachments report.pdf --extract ./files
+npx pdfium arrange a.pdf b.pdf -o merged.pdf --pages 1,3-5
+npx pdfium tile slides.pdf -o handout.pdf --cols 2 --rows 2 --paper a4 --landscape
+npx pdfium download --platform win32 --arch x64 --dest ./vendor/win32-x64
+```
+
+### 5. Raw low-level escape hatch (`@node-ctypes/pdfium/raw`)
 
 ```ts
 import { raw } from "@node-ctypes/pdfium";
 // or: import * as pdfiumRaw from "@node-ctypes/pdfium/raw";
 ```
 
-Every high-level handle (`pdfium.raw`, `doc.rawHandle`, `page.rawHandle`, `textPage.rawHandle`) exposes the underlying typed handle for direct interop with all 469+ official PDFium C functions.
+Every high-level handle (`pdfium.raw`, `doc.rawHandle`, `page.rawHandle`, `textPage.rawHandle`, `obj.rawHandle`) exposes the underlying typed handle for direct interop with all 469+ official PDFium C functions.
 
 ## Binary Resolution Order
 
@@ -88,7 +139,7 @@ Every high-level handle (`pdfium.raw`, `doc.rawHandle`, `page.rawHandle`, `textP
 7. OS user cache (`~/.cache/node-pdfium/chromium-8206/<platform>-<arch>/` or `%LOCALAPPDATA%\node-pdfium\...`)
 8. System library via `node-ctypes` `find_library("pdfium")`
 
-Supported prebuilt targets from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries): `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`. Cross-platform downloads are supported via `npx pdfium-download --platform <os> --arch <arch> --dest <dir>` or `ensurePdfiumBinary({ platform, arch, destDir })`.
+Supported prebuilt targets from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries): `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`. Cross-platform downloads are supported via `npx pdfium download --platform <os> --arch <arch> --dest <dir>` (or `npx pdfium-download`) or `ensurePdfiumBinary({ platform, arch, destDir })`.
 
 ## Electron Packaging
 
