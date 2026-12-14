@@ -32,6 +32,11 @@ export interface ResolveBinaryOptions {
   libraryPath?: string;
   /** Extra directories to probe (each checked directly and under `lib/` and `bin/`). */
   searchDirs?: readonly string[];
+  /**
+   * Override Electron's `process.resourcesPath` directory (default: `process.resourcesPath` when
+   * running under Electron). Pass `""` to disable packaged-resources lookup.
+   */
+  resourcesPath?: string;
   /** Override base cache directory (default: OS user cache dir + `node-pdfium`). */
   cacheDir?: string;
   /** PDFium build number to look up inside the cache directory (default: `DEFAULT_PDFIUM_BUILD`). */
@@ -154,6 +159,18 @@ export function getDefaultCacheDir(): string {
   return path.join(os.homedir(), ".cache", "node-pdfium");
 }
 
+const IS_ASAR_SEGMENT_RE = /(^|[\\/])[^\\/]+\.asar(?=[\\/]|$)/i;
+const ASAR_SEGMENT_REPLACE_RE = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/gi;
+
+/**
+ * Rewrite an Electron `.asar` archive path (e.g. `.../app.asar/vendor/...`) to its
+ * loadable `.asar.unpacked` sibling (`.../app.asar.unpacked/vendor/...`).
+ * Paths that are already unpacked or outside an `.asar` archive are returned unchanged.
+ */
+export function normalizeAsarPath(filePath: string): string {
+  return filePath.replace(ASAR_SEGMENT_REPLACE_RE, "$1$2.unpacked");
+}
+
 function isExistingFile(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();
@@ -163,9 +180,13 @@ function isExistingFile(filePath: string): boolean {
 }
 
 function probeDirectory(dir: string, fileNames: readonly string[]): string | null {
+  // OS dynamic loaders (dlopen / LoadLibrary) cannot load shared libraries stored inside
+  // an Electron .asar archive even though Electron's patched fs.statSync reports them as files.
+  // Always probe the unpacked sibling directory instead.
+  const effectiveDir = IS_ASAR_SEGMENT_RE.test(dir) ? normalizeAsarPath(dir) : dir;
   const subdirs = ["", "lib", "bin"];
   for (const sub of subdirs) {
-    const base = sub ? path.join(dir, sub) : dir;
+    const base = sub ? path.join(effectiveDir, sub) : effectiveDir;
     for (const file of fileNames) {
       const candidate = path.join(base, file);
       if (isExistingFile(candidate)) return candidate;
@@ -174,25 +195,35 @@ function probeDirectory(dir: string, fileNames: readonly string[]): string | nul
   return null;
 }
 
+function resolveExplicitFilePath(filePath: string): string {
+  if (IS_ASAR_SEGMENT_RE.test(filePath)) {
+    const unpacked = normalizeAsarPath(filePath);
+    if (isExistingFile(unpacked)) return unpacked;
+  }
+  return filePath;
+}
+
 /**
  * Locate an existing PDFium shared library on disk without triggering any network downloads.
  *
  * Search order:
- * 1. Explicit `options.libraryPath`
+ * 1. Explicit `options.libraryPath` (rewriting `.asar` → `.asar.unpacked` if unpacked exists)
  * 2. `PDFIUM_LIBRARY_PATH` environment variable
- * 3. `options.searchDirs`
- * 4. Local `<cwd>/vendor/pdfium/<platform>-<arch>` and `<cwd>/vendor/pdfium`
- * 5. Cache directory `<cacheDir>/chromium-<build>/<platform>-<arch>`
- * 6. System library search via `node-ctypes`'s `find_library("pdfium")`
+ * 3. `options.searchDirs` (rewriting `.asar` → `.asar.unpacked`)
+ * 4. Electron packaged resources (`<resourcesPath>/pdfium/<platform>-<arch>`,
+ *    `<resourcesPath>/pdfium`, and `<resourcesPath>/app.asar.unpacked/vendor/pdfium/...`)
+ * 5. Local `<cwd>/vendor/pdfium/<platform>-<arch>` and `<cwd>/vendor/pdfium`
+ * 6. Cache directory `<cacheDir>/chromium-<build>/<platform>-<arch>`
+ * 7. System library search via `node-ctypes`'s `find_library("pdfium")`
  */
 export function resolvePdfiumLibraryPath(options: ResolveBinaryOptions = {}): string | null {
   if (options.libraryPath) {
-    return options.libraryPath;
+    return resolveExplicitFilePath(options.libraryPath);
   }
 
   const envPath = process.env[PDFIUM_ENV_VAR]?.trim();
   if (envPath) {
-    return envPath;
+    return resolveExplicitFilePath(envPath);
   }
 
   const fileNames =
@@ -207,8 +238,27 @@ export function resolvePdfiumLibraryPath(options: ResolveBinaryOptions = {}): st
     if (found) return found;
   }
 
-  const cwd = options.cwd ?? process.cwd();
   const platArch = `${process.platform}-${process.arch}`;
+
+  const rawResourcesPath =
+    options.resourcesPath !== undefined
+      ? options.resourcesPath
+      : (process as { resourcesPath?: unknown }).resourcesPath;
+  if (typeof rawResourcesPath === "string" && rawResourcesPath.trim().length > 0) {
+    const resRoot = path.resolve(rawResourcesPath.trim());
+    const electronDirs = [
+      path.join(resRoot, "pdfium", platArch),
+      path.join(resRoot, "pdfium"),
+      path.join(resRoot, "app.asar.unpacked", "vendor", "pdfium", platArch),
+      path.join(resRoot, "app.asar.unpacked", "vendor", "pdfium"),
+    ];
+    for (const dir of electronDirs) {
+      const found = probeDirectory(dir, fileNames);
+      if (found) return found;
+    }
+  }
+
+  const cwd = options.cwd ?? process.cwd();
   const vendorDirs = [
     path.join(cwd, "vendor", "pdfium", platArch),
     path.join(cwd, "vendor", "pdfium"),

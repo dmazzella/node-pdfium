@@ -1,6 +1,6 @@
 {
   "name": "@node-ctypes/pdfium",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Typed, memory-safe PDFium bindings and dedicated-thread Executor API for Node.js powered by node-ctypes and @node-ctypes/ctypesgen",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -75,7 +75,7 @@
     "node-ctypes": "^2.18.2"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "typedoc": "^0.28.20",
     "typescript": "~6.0.3"
   }

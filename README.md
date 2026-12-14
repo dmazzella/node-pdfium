@@ -71,14 +71,15 @@ Every high-level handle (`pdfium.raw`, `doc.rawHandle`, `page.rawHandle`, `textP
 
 ## Binary Resolution Order
 
-1. Explicit `{ libraryPath }` option
+1. Explicit `{ libraryPath }` option (rewriting `.asar` → `.asar.unpacked` when unpacked exists)
 2. `PDFIUM_LIBRARY_PATH` environment variable
 3. Caller `{ searchDirs }`
-4. Local `./vendor/pdfium/<platform>-<arch>/`
-5. OS user cache (`~/.cache/node-pdfium/chromium-8206/<platform>-<arch>/` or `%LOCALAPPDATA%\node-pdfium\...`)
-6. System library via `node-ctypes` `find_library("pdfium")`
+4. Electron packaged resources (`<process.resourcesPath>/pdfium/<platform>-<arch>/`, `<process.resourcesPath>/pdfium/`, and `<process.resourcesPath>/app.asar.unpacked/vendor/pdfium/...`)
+5. Local `./vendor/pdfium/<platform>-<arch>/`
+6. OS user cache (`~/.cache/node-pdfium/chromium-8206/<platform>-<arch>/` or `%LOCALAPPDATA%\node-pdfium\...`)
+7. System library via `node-ctypes` `find_library("pdfium")`
 
-Supported prebuilt targets from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries): `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`.
+Supported prebuilt targets from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries): `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`. Cross-platform downloads are supported via `npx pdfium-download --platform <os> --arch <arch> --dest <dir>` or `ensurePdfiumBinary({ platform, arch, destDir })`.
 
 ## Guides
 

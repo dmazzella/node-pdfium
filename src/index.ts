@@ -14,6 +14,7 @@ export {
   getDefaultCacheDir,
   getPdfiumDownloadUrl,
   getPdfiumTarget,
+  normalizeAsarPath,
   resolvePdfiumLibraryPath,
   type DownloadPdfiumOptions,
   type DownloadPdfiumResult,

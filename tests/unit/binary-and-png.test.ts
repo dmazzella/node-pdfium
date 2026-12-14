@@ -10,6 +10,7 @@ import {
   extractTarGz,
   getPdfiumDownloadUrl,
   getPdfiumTarget,
+  normalizeAsarPath,
   resolvePdfiumLibraryPath,
 } from "../../src/binary.ts";
 import { PdfBitmap } from "../../src/bitmap.ts";
@@ -113,6 +114,85 @@ describe("binary target mapping, resolver & tar.gz extractor", () => {
 
       delete process.env[PDFIUM_ENV_VAR];
       assert.equal(resolvePdfiumLibraryPath({ searchDirs: [tmp] }), fakeLib);
+    } finally {
+      if (prevEnv === undefined) delete process.env[PDFIUM_ENV_VAR];
+      else process.env[PDFIUM_ENV_VAR] = prevEnv;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Electron resourcesPath lookup and .asar -> .asar.unpacked rewriting", () => {
+    assert.equal(
+      normalizeAsarPath("/Applications/App.app/Contents/Resources/app.asar/vendor/pdfium/lib/libpdfium.dylib"),
+      "/Applications/App.app/Contents/Resources/app.asar.unpacked/vendor/pdfium/lib/libpdfium.dylib",
+    );
+    assert.equal(
+      normalizeAsarPath("C:\\App\\resources\\app.asar\\vendor\\pdfium\\bin\\pdfium.dll"),
+      "C:\\App\\resources\\app.asar.unpacked\\vendor\\pdfium\\bin\\pdfium.dll",
+    );
+    assert.equal(
+      normalizeAsarPath("/Applications/App.app/Contents/Resources/app.asar.unpacked/vendor/pdfium/lib/libpdfium.dylib"),
+      "/Applications/App.app/Contents/Resources/app.asar.unpacked/vendor/pdfium/lib/libpdfium.dylib",
+    );
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "node-pdfium-electron-"));
+    const prevEnv = process.env[PDFIUM_ENV_VAR];
+    try {
+      delete process.env[PDFIUM_ENV_VAR];
+      const platArch = `${process.platform}-${process.arch}`;
+      const libName =
+        process.platform === "win32"
+          ? "pdfium.dll"
+          : process.platform === "darwin"
+            ? "libpdfium.dylib"
+            : "libpdfium.so";
+
+      // 1. Packaged resourcesPath wins over local cwd/vendor
+      const resDir = path.join(tmp, "Resources");
+      const cwdDir = path.join(tmp, "cwd");
+      const resLib = path.join(resDir, "pdfium", platArch, "lib", libName);
+      const cwdLib = path.join(cwdDir, "vendor", "pdfium", platArch, "lib", libName);
+      fs.mkdirSync(path.dirname(resLib), { recursive: true });
+      fs.mkdirSync(path.dirname(cwdLib), { recursive: true });
+      fs.writeFileSync(resLib, "from-resources");
+      fs.writeFileSync(cwdLib, "from-cwd");
+
+      assert.equal(
+        resolvePdfiumLibraryPath({ resourcesPath: resDir, cwd: cwdDir, cacheDir: path.join(tmp, "empty-cache") }),
+        resLib,
+      );
+
+      // 2. Fallback to app.asar.unpacked/vendor/pdfium inside resourcesPath
+      fs.rmSync(path.join(resDir, "pdfium"), { recursive: true, force: true });
+      const unpackedVendorLib = path.join(resDir, "app.asar.unpacked", "vendor", "pdfium", platArch, "lib", libName);
+      fs.mkdirSync(path.dirname(unpackedVendorLib), { recursive: true });
+      fs.writeFileSync(unpackedVendorLib, "from-unpacked");
+
+      assert.equal(
+        resolvePdfiumLibraryPath({ resourcesPath: resDir, cwd: cwdDir, cacheDir: path.join(tmp, "empty-cache") }),
+        unpackedVendorLib,
+      );
+
+      // 3. Probing a searchDir inside app.asar automatically resolves app.asar.unpacked
+      const inAsarDir = path.join(resDir, "app.asar", "vendor", "pdfium", platArch);
+      assert.equal(
+        resolvePdfiumLibraryPath({ searchDirs: [inAsarDir], resourcesPath: "", cwd: cwdDir }),
+        unpackedVendorLib,
+      );
+
+      // 4. Explicit libraryPath pointing inside app.asar rewrites to app.asar.unpacked when present
+      const inAsarLib = path.join(resDir, "app.asar", "vendor", "pdfium", platArch, "lib", libName);
+      assert.equal(resolvePdfiumLibraryPath({ libraryPath: inAsarLib }), unpackedVendorLib);
+
+      // 5. A library present ONLY inside an un-unpacked .asar directory is never returned by searchDirs
+      const onlyAsarDir = path.join(tmp, "only.asar", "pdfium");
+      const onlyAsarLib = path.join(onlyAsarDir, "lib", libName);
+      fs.mkdirSync(path.dirname(onlyAsarLib), { recursive: true });
+      fs.writeFileSync(onlyAsarLib, "cannot-dlopen-in-asar");
+      assert.equal(
+        resolvePdfiumLibraryPath({ searchDirs: [onlyAsarDir], resourcesPath: "", cwd: cwdDir }),
+        cwdLib,
+      );
     } finally {
       if (prevEnv === undefined) delete process.env[PDFIUM_ENV_VAR];
       else process.env[PDFIUM_ENV_VAR] = prevEnv;

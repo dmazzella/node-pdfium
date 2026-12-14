@@ -15,11 +15,22 @@ npx pdfium-download
 
 `pdfium-download` fetches the pinned Chromium PDFium release (`chromium/8206`) from [`bblanchon/pdfium-binaries`](https://github.com/bblanchon/pdfium-binaries) into your OS cache directory (`~/.cache/node-pdfium` on Linux/macOS, `%LOCALAPPDATA%\node-pdfium` on Windows) using pure Node.js (`fetch` + `node:zlib` — no external `tar` or `curl` required).
 
-To bundle the binary inside a project or Electron app:
+To bundle the binary inside a project or Electron app (including cross-platform packaging for another OS/arch):
 
 ```bash
-npx pdfium-download --dest ./vendor/pdfium/darwin-arm64
+npx pdfium-download --platform darwin --arch arm64 --dest ./vendor/pdfium/darwin-arm64
 ```
+
+### Packaging in Electron (`electron-builder`)
+
+Because OS dynamic loaders (`dlopen` / `LoadLibrary`) cannot load shared libraries from inside `app.asar`, bundle the target PDFium binary outside the archive — either via an `afterPack` hook calling `ensurePdfiumBinary({ platform, arch, destDir: path.join(resourcesDir, "pdfium", `${platform}-${arch}`) })` or via `extraResources` pointing to `pdfium/<platform>-<arch>`.
+
+At runtime inside Electron, `resolvePdfiumLibraryPath()` automatically probes:
+
+1. `process.resourcesPath/pdfium/<platform>-<arch>` and `process.resourcesPath/pdfium`
+2. `process.resourcesPath/app.asar.unpacked/vendor/pdfium/<platform>-<arch>` (and rewrites `.asar` → `.asar.unpacked` for any `searchDirs` / `libraryPath`)
+
+Also keep `asarUnpack: ["**/*.node"]` so `node-ctypes`'s native addon is unpacked on disk.
 
 Or pass an explicit path or environment variable:
 
