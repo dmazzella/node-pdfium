@@ -160,6 +160,22 @@ describe("sync PdfiumLibrary integration (live libpdfium)", { concurrency: 1 }, 
     assert.deepEqual(sigs[0]!.byteRange, [0, 120, 260, 80]);
     assert.equal(sigs[0]!.contents.toString("hex"), "3082000a06092a864886f70d010702");
 
+    // Verify FPDF_FFLDraw renders AcroForm signature widget appearance (/AP /N) by default in RGBA
+    using sigPage = signedDoc.getPage(0);
+    const sigWithForm = sigPage.render({ scale: 1, format: "RGBA" });
+    const sigNoForm = sigPage.render({ scale: 1, format: "RGBA", renderForm: false });
+    // Center of /Rect [72 500 250 560] in top-down bitmap coords (page height 792): x=160, y=792-530=262
+    const pxOff = (262 * sigWithForm.width + 160) * 4;
+    assert.ok(sigWithForm.data[pxOff]! > 220, "expected orange R channel from FPDF_FFLDraw");
+    assert.ok(
+      sigWithForm.data[pxOff + 1]! > 100 && sigWithForm.data[pxOff + 1]! < 160,
+      "expected orange G channel from FPDF_FFLDraw",
+    );
+    assert.ok(sigWithForm.data[pxOff + 2]! < 20, "expected orange B channel from FPDF_FFLDraw");
+    assert.equal(sigNoForm.data[pxOff], 255);
+    assert.equal(sigNoForm.data[pxOff + 1], 255);
+    assert.equal(sigNoForm.data[pxOff + 2], 255);
+
     // Create, importPages, deletePage, saveWithVersion & round-trip reload
     using merged = pdfium.createDocument();
     const blank = merged.newPage(0, 400, 400);

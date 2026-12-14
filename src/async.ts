@@ -29,6 +29,7 @@ import {
   type ExecutorBindings,
   type FPDF_BOOKMARK,
   type FPDF_DOCUMENT,
+  type FPDF_FORMHANDLE,
   type LibraryBindings,
 } from "./raw/pdfium_raw.ts";
 import {
@@ -115,8 +116,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
   private readonly _handle: FPDF_DOCUMENT;
   private readonly _runExclusive: <T>(task: () => Promise<T>) => Promise<T>;
   private readonly _onClose: (doc: AsyncPdfDocument) => void;
-  // Retained strongly for the native lifetime of FPDF_LoadMemDocument64
+  // Retained strongly for the native lifetime of FPDF_LoadMemDocument64 and FPDF_FORMFILLINFO
   private readonly _pinned = new Set<unknown>();
+  private _formHandle: FPDF_FORMHANDLE | null = null;
   private _closed = false;
 
   constructor(
@@ -155,6 +157,19 @@ export class AsyncPdfDocument implements AsyncDisposable {
       this._assertOpen(op);
       return task();
     });
+  }
+
+  /** Lazily initialize PDFium's form-fill environment once per document (caller must hold `_runExclusive`). */
+  private async _ensureFormHandleUnlocked(): Promise<FPDF_FORMHANDLE | null> {
+    if (this._formHandle) return this._formHandle;
+    const info = new FPDF_FORMFILLINFO();
+    info.version = 1;
+    const fh = await this._fn.FPDFDOC_InitFormFillEnvironment(this._handle, byref(info));
+    if (fh) {
+      this._pinned.add(info);
+      this._formHandle = fh;
+    }
+    return this._formHandle;
   }
 
   async getPageCount(): Promise<number> {
@@ -284,49 +299,38 @@ export class AsyncPdfDocument implements AsyncDisposable {
         const count = await this._fn.FPDFPage_GetAnnotCount(page);
         if (count <= 0) return widgets;
 
-        const formInfo = new FPDF_FORMFILLINFO();
-        formInfo.version = 1;
-        const formHandle = await this._fn.FPDFDOC_InitFormFillEnvironment(
-          this._handle,
-          byref(formInfo),
-        );
-        try {
-          for (let i = 0; i < count; i++) {
-            const annot = await this._fn.FPDFPage_GetAnnot(page, i);
-            if (!annot) continue;
-            try {
-              const subtype = await this._fn.FPDFAnnot_GetSubtype(annot);
-              if (subtype !== FPDF_ANNOT_WIDGET) continue;
-              const fieldType = formHandle
-                ? await this._fn.FPDFAnnot_GetFormFieldType(formHandle, annot)
-                : -1;
-              if (fieldType !== FPDF_FORMFIELD_SIGNATURE) continue;
+        const formHandle = await this._ensureFormHandleUnlocked();
+        for (let i = 0; i < count; i++) {
+          const annot = await this._fn.FPDFPage_GetAnnot(page, i);
+          if (!annot) continue;
+          try {
+            const subtype = await this._fn.FPDFAnnot_GetSubtype(annot);
+            if (subtype !== FPDF_ANNOT_WIDGET) continue;
+            const fieldType = formHandle
+              ? await this._fn.FPDFAnnot_GetFormFieldType(formHandle, annot)
+              : -1;
+            if (fieldType !== FPDF_FORMFIELD_SIGNATURE) continue;
 
-              const rect = new FS_RECTF();
-              if (!(await this._fn.FPDFAnnot_GetRect(annot, byref(rect)))) continue;
-              const left = Math.min(rect.left, rect.right);
-              const right = Math.max(rect.left, rect.right);
-              const bottom = Math.min(rect.bottom, rect.top);
-              const top = Math.max(rect.bottom, rect.top);
-              if (right - left <= 4 || top - bottom <= 4) continue;
+            const rect = new FS_RECTF();
+            if (!(await this._fn.FPDFAnnot_GetRect(annot, byref(rect)))) continue;
+            const left = Math.min(rect.left, rect.right);
+            const right = Math.max(rect.left, rect.right);
+            const bottom = Math.min(rect.bottom, rect.top);
+            const top = Math.max(rect.bottom, rect.top);
+            if (right - left <= 4 || top - bottom <= 4) continue;
 
-              const fieldName =
-                (await readUtf16Async((buf, len) =>
-                  this._fn.FPDFAnnot_GetStringValue(annot, "T", buf, len),
-                )) || "Digital Signature";
-              widgets.push({
-                index: i,
-                fieldName,
-                pageIndex: index,
-                rect: { left, bottom, right, top },
-              });
-            } finally {
-              await this._fn.FPDFPage_CloseAnnot(annot);
-            }
-          }
-        } finally {
-          if (formHandle) {
-            await this._fn.FPDFDOC_ExitFormFillEnvironment(formHandle);
+            const fieldName =
+              (await readUtf16Async((buf, len) =>
+                this._fn.FPDFAnnot_GetStringValue(annot, "T", buf, len),
+              )) || "Digital Signature";
+            widgets.push({
+              index: i,
+              fieldName,
+              pageIndex: index,
+              rect: { left, bottom, right, top },
+            });
+          } finally {
+            await this._fn.FPDFPage_CloseAnnot(annot);
           }
         }
       } finally {
@@ -346,7 +350,15 @@ export class AsyncPdfDocument implements AsyncDisposable {
       if (!page) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), `FPDF_LoadPage(${index})`);
       }
+      const shouldRenderForm = options.renderForm ?? (options.annotations ?? true);
+      let formHandle: FPDF_FORMHANDLE | null = null;
       try {
+        if (shouldRenderForm && !options.matrix) {
+          formHandle = await this._ensureFormHandleUnlocked();
+          if (formHandle) {
+            await this._fn.FORM_OnAfterLoadPage(page, formHandle);
+          }
+        }
         const pageW = await this._fn.FPDF_GetPageWidthF(page);
         const pageH = await this._fn.FPDF_GetPageHeightF(page);
         const format: PdfBitmapFormat = options.format ?? "RGBA";
@@ -380,6 +392,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
             await this._fn.FPDF_RenderPageBitmapWithMatrix(bmp, page, byref(m), byref(clip), flags);
           } else {
             await this._fn.FPDF_RenderPageBitmap(bmp, page, 0, 0, width, height, rotateCode, flags);
+            if (formHandle) {
+              await this._fn.FPDF_FFLDraw(formHandle, bmp, page, 0, 0, width, height, rotateCode, flags);
+            }
           }
 
           const stride = await this._fn.FPDFBitmap_GetStride(bmp);
@@ -392,6 +407,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
           await this._fn.FPDFBitmap_Destroy(bmp);
         }
       } finally {
+        if (formHandle) {
+          await this._fn.FORM_OnBeforeClosePage(page, formHandle);
+        }
         await this._fn.FPDF_ClosePage(page);
       }
     });
@@ -581,6 +599,11 @@ export class AsyncPdfDocument implements AsyncDisposable {
     if (this._closed) return;
     this._closed = true;
     this._onClose(this);
+    if (this._formHandle) {
+      const fh = this._formHandle;
+      this._formHandle = null;
+      await this._fn.FPDFDOC_ExitFormFillEnvironment(fh);
+    }
     await this._fn.FPDF_CloseDocument(this._handle);
     this._pinned.clear();
   }

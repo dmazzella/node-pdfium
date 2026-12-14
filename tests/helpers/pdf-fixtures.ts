@@ -89,6 +89,7 @@ export function createRichTestPdf(): Buffer {
 export function createSignedPdfFixture(): Buffer {
   const sigHex = "3082000a06092a864886f70d010702"; // DER prefix sample
   const stream = "BT /F1 18 Tf 72 720 Td (Signed Document) Tj ET";
+  const apStream = "q 1 0.5 0 rg 0 0 178 60 re f Q";
   const objs = [
     // 1: Catalog with AcroForm referencing Signature field 6
     "<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 3 /Fields [6 0 R] >> >>",
@@ -100,10 +101,12 @@ export function createSignedPdfFixture(): Buffer {
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     // 5: Stream
     `<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`,
-    // 6: Signature form field / Widget annotation
-    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [72 500 250 560] /P 3 0 R /V 7 0 R >>",
+    // 6: Signature form field / Widget annotation with visible orange appearance stream
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [72 500 250 560] /P 3 0 R /V 7 0 R /AP << /N 8 0 R >> >>",
     // 7: Signature dictionary
     `<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /ByteRange [0 120 260 80] /Contents <${sigHex}> /Reason (Approved for testing) /M (D:20261214000000+01'00') >>`,
+    // 8: Normal appearance Form XObject (solid orange rectangle)
+    `<< /Type /XObject /Subtype /Form /BBox [0 0 178 60] /Length ${Buffer.byteLength(apStream, "latin1")} >>\nstream\n${apStream}\nendstream`,
   ];
 
   return buildPdfFromObjects(objs, 1);

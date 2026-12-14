@@ -235,6 +235,7 @@ export class PdfPage extends OwnedHandle {
   private readonly _docHandle: FPDF_DOCUMENT;
   private readonly _handle: FPDF_PAGE;
   private readonly _getFormHandle: () => FPDF_FORMHANDLE | null;
+  private _formLoadedHandle: FPDF_FORMHANDLE | null = null;
   readonly index: number;
 
   constructor(
@@ -435,9 +436,14 @@ export class PdfPage extends OwnedHandle {
         this._raw.FPDF_RenderPageBitmap(bmp, this._handle, 0, 0, width, height, rotateCode, flags);
       }
 
-      if (options.renderForm) {
+      const shouldRenderForm = options.renderForm ?? (options.annotations ?? true);
+      if (shouldRenderForm && !options.matrix) {
         const formHandle = this._getFormHandle();
         if (formHandle) {
+          if (!this._formLoadedHandle) {
+            this._raw.FORM_OnAfterLoadPage(this._handle, formHandle);
+            this._formLoadedHandle = formHandle;
+          }
           this._raw.FPDF_FFLDraw(formHandle, bmp, this._handle, 0, 0, width, height, rotateCode, flags);
         }
       }
@@ -583,6 +589,10 @@ export class PdfPage extends OwnedHandle {
   }
 
   protected release(): void {
+    if (this._formLoadedHandle) {
+      this._raw.FORM_OnBeforeClosePage(this._handle, this._formLoadedHandle);
+      this._formLoadedHandle = null;
+    }
     this._raw.FPDF_ClosePage(this._handle);
   }
 }

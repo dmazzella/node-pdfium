@@ -69,7 +69,10 @@ export interface RenderPageOptions {
   background?: number;
   /** Render annotations (default `true`). */
   annotations?: boolean;
-  /** Render interactive form fields via `FPDF_FFLDraw` when form support is enabled (default `false`). */
+  /**
+   * Render interactive AcroForm fields and signature widget appearances via `FPDF_FFLDraw`
+   * (default: matches `annotations`, i.e. `true` unless `annotations: false` or `renderForm: false`).
+   */
   renderForm?: boolean;
   /** Render in grayscale (default `false`). */
   grayscale?: boolean;

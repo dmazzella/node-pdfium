@@ -73,6 +73,21 @@ describe("AsyncPdfium dedicated-thread Executor integration", { concurrency: 1 }
     assert.equal(widgets[0]!.fieldName, "Signature1");
     assert.equal(Math.round(widgets[0]!.rect.left), 72);
 
+    // Async FPDF_FFLDraw renders AcroForm signature appearance stream by default with exact RGBA channels
+    const asyncSigForm = await signedDoc.renderPage(0, { scale: 1, format: "RGBA" });
+    const asyncSigNoForm = await signedDoc.renderPage(0, {
+      scale: 1,
+      format: "RGBA",
+      renderForm: false,
+    });
+    const sigPxOff = (262 * asyncSigForm.width + 160) * 4;
+    assert.ok(asyncSigForm.data[sigPxOff]! > 220);
+    assert.ok(asyncSigForm.data[sigPxOff + 1]! > 100 && asyncSigForm.data[sigPxOff + 1]! < 160);
+    assert.ok(asyncSigForm.data[sigPxOff + 2]! < 20);
+    assert.equal(asyncSigNoForm.data[sigPxOff], 255);
+    assert.equal(asyncSigNoForm.data[sigPxOff + 1], 255);
+    assert.equal(asyncSigNoForm.data[sigPxOff + 2], 255);
+
     // Concurrency stress: fire concurrent renders + close() mid-flight (must never UAF/crash)
     const raceDoc = await pdfium.openDocument(richBytes);
     const inFlight = [
