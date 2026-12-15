@@ -53,7 +53,7 @@ using pdfium = PdfiumLibrary.init({
 | Synchronous | `PdfiumLibrary.init()` | Calling thread | CLI tools, scripts, batch jobs, `worker_threads` |
 | Dedicated-Thread Async | `await AsyncPdfium.create()` | Single dedicated `Executor` OS thread | HTTP servers, Electron main process, concurrent APIs |
 
-> **Important**: PDFium maintains process-global state and is not thread-safe. Do not mix concurrent calls from `PdfiumLibrary` and `AsyncPdfium` in the same process at the same time — pick one mode per process.
+> **Important**: PDFium maintains process-global state and is not thread-safe. `@node-ctypes/pdfium` enforces a single active runtime per OS process across `PdfiumLibrary`, `AsyncPdfium`, and `worker_threads`, throwing `PdfiumError` (`PDFIUM_ERR_RUNTIME_ACTIVE`) if a second concurrent runtime is initialized — pick one runtime per process or isolate parallel runtimes in separate OS processes (such as Electron `utilityProcess` or `child_process`).
 
 ## Deterministic Lifetime Management
 

@@ -16,6 +16,9 @@ using page = doc.getPage(0);
 const bmp = page.render({ dpi: 150, format: "RGBA" });
 fs.writeFileSync("page-150dpi.png", bmp.toPng());
 
+// For servers / Electron, offload PNG zlib compression onto Node.js's libuv threadpool:
+// const pngAsync = await bmp.toPngAsync(); // or await encodePngAsync(...)
+
 // Fixed width thumbnail (height preserves aspect ratio)
 const thumb = page.render({ width: 320, format: "RGB" });
 

@@ -1,4 +1,10 @@
-import { convertBgrToRgb, convertBgraToRgba, encodePng, type EncodePngOptions } from "./png.ts";
+import {
+  convertBgrToRgb,
+  convertBgraToRgba,
+  encodePng,
+  encodePngAsync,
+  type EncodePngOptions,
+} from "./png.ts";
 
 /** Supported output pixel formats for rendered PDFium bitmaps. */
 export type PdfBitmapFormat = "RGBA" | "BGRA" | "RGB" | "BGR" | "Gray";
@@ -70,26 +76,43 @@ export class PdfBitmap {
     return out;
   }
 
-  /**
-   * Encode this bitmap into a valid PNG `Buffer` using pure Node.js (`node:zlib`, zero external dependencies).
-   */
-  toPng(options?: EncodePngOptions): Buffer {
+  private _resolvePngInput(): { pixels: Buffer; channels: 1 | 3 | 4 } {
     if (this.format === "RGBA") {
-      return encodePng(this.data, this.width, this.height, 4, options);
+      return { pixels: this.data, channels: 4 };
     }
     if (this.format === "RGB") {
-      return encodePng(this.data, this.width, this.height, 3, options);
+      return { pixels: this.data, channels: 3 };
     }
     if (this.format === "Gray") {
-      return encodePng(this.data, this.width, this.height, 1, options);
+      return { pixels: this.data, channels: 1 };
     }
     if (this.format === "BGRA") {
-      const rgba = convertBgraToRgba(this.data, this.width, this.height, this.stride);
-      return encodePng(rgba, this.width, this.height, 4, options);
+      return {
+        pixels: convertBgraToRgba(this.data, this.width, this.height, this.stride),
+        channels: 4,
+      };
     }
     // BGR -> RGB
-    const rgb = convertBgrToRgb(this.data, this.width, this.height, this.stride);
-    return encodePng(rgb, this.width, this.height, 3, options);
+    return {
+      pixels: convertBgrToRgb(this.data, this.width, this.height, this.stride),
+      channels: 3,
+    };
+  }
+
+  /**
+   * Encode this bitmap into a valid PNG `Buffer` synchronously.
+   */
+  toPng(options?: EncodePngOptions): Buffer {
+    const { pixels, channels } = this._resolvePngInput();
+    return encodePng(pixels, this.width, this.height, channels, options);
+  }
+
+  /**
+   * Encode this bitmap into a valid PNG `Buffer` asynchronously on Node.js's libuv threadpool.
+   */
+  toPngAsync(options?: EncodePngOptions): Promise<Buffer> {
+    const { pixels, channels } = this._resolvePngInput();
+    return encodePngAsync(pixels, this.width, this.height, channels, options);
   }
 
   /**

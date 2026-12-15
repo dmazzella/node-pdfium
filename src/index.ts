@@ -8,7 +8,7 @@ export { PdfMatrix } from "./matrix.ts";
 export { AsyncPdfium, AsyncPdfDocument, type AsyncPdfiumOptions } from "./async.ts";
 export { OwnedHandle } from "./lifetime.ts";
 export { PdfiumError, PDFIUM_ERROR_NAMES } from "./errors.ts";
-export { encodePng, type EncodePngOptions } from "./png.ts";
+export { encodePng, encodePngAsync, type EncodePngOptions } from "./png.ts";
 export { createFileStreamSource, createBufferSource } from "./file-access.ts";
 export { parsePageRange, runCli, type CliIo } from "./cli.ts";
 export {
@@ -58,6 +58,7 @@ export type {
   PdfSignatureInfo,
   PdfSignatureWidgetInfo,
   PdfSize,
+  PdfTaskPriority,
   PdfTextSearchMatch,
   PdfTextSearchOptions,
   PdfiumInitOptions,

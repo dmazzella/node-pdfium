@@ -97,6 +97,9 @@ export interface PdfCustomSource {
   close?(): void;
 }
 
+/** Priority bucket for tasks scheduled on `AsyncPdfium`. */
+export type PdfTaskPriority = "high" | "normal" | "low";
+
 /** Options for initializing `PdfiumLibrary` or `AsyncPdfium`. */
 export interface PdfiumInitOptions extends ResolveBinaryOptions {
   /** Optional array of custom user font search directories forwarded to `FPDF_LIBRARY_CONFIG`. */
@@ -172,6 +175,16 @@ export interface RenderPageOptions {
   matrix?: PdfMatrixLike;
   /** Optional clipping rect in device pixels (used with `matrix`). */
   clipRect?: PdfRect;
+  /**
+   * Optional scheduling priority when invoked on `AsyncPdfium` (`"high"` runs ahead of queued
+   * `"normal"` and `"low"` tasks).
+   */
+  priority?: PdfTaskPriority;
+  /**
+   * Optional `AbortSignal` to cancel queued (or in-flight) `AsyncPdfium` render tasks cleanly
+   * with `PdfiumError` (`PDFIUM_ERR_ABORTED`).
+   */
+  signal?: AbortSignal;
 }
 
 /** Options for full-text search on a page. */

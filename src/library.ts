@@ -14,6 +14,8 @@ import { createBinaryNotFoundError, createPdfiumError } from "./errors.ts";
 import { createFileStreamSource, createManagedFileAccess } from "./file-access.ts";
 import { OwnedHandle } from "./lifetime.ts";
 import { PdfDocument } from "./document.ts";
+import { FPDF_ERR_FILE } from "./raw/pdfium_raw.ts";
+import { acquirePdfiumRuntime, releasePdfiumRuntime } from "./runtime-guard.ts";
 import type { OpenDocumentOptions, PdfCustomSource, PdfiumInitOptions } from "./types.ts";
 
 /**
@@ -28,13 +30,20 @@ import type { OpenDocumentOptions, PdfCustomSource, PdfiumInitOptions } from "./
  */
 export class PdfiumLibrary extends OwnedHandle {
   private readonly _raw: LibraryBindings;
+  private readonly _runtimeToken: symbol;
   readonly libraryPath: string | null;
   // Kept alive if userFontPaths was passed to FPDF_LIBRARY_CONFIG
   private readonly _pinned = new Set<unknown>();
 
-  private constructor(raw: LibraryBindings, libraryPath: string | null, options: PdfiumInitOptions) {
+  private constructor(
+    raw: LibraryBindings,
+    libraryPath: string | null,
+    options: PdfiumInitOptions,
+    runtimeToken: symbol,
+  ) {
     super();
     this._raw = raw;
+    this._runtimeToken = runtimeToken;
     this.libraryPath = libraryPath;
 
     const config = new FPDF_LIBRARY_CONFIG();
@@ -74,8 +83,16 @@ export class PdfiumLibrary extends OwnedHandle {
         `Could not locate native PDFium library. Run "npx pdfium-download" (or call PdfiumLibrary.initOrDownload()), set PDFIUM_LIBRARY_PATH, or pass { libraryPath }.`,
       );
     }
-    const raw = loadLibrary(resolved);
-    return new PdfiumLibrary(raw, resolved, options);
+    const runtimeToken = acquirePdfiumRuntime("sync", "PdfiumLibrary.init");
+    let raw: LibraryBindings | undefined;
+    try {
+      raw = loadLibrary(resolved);
+      return new PdfiumLibrary(raw, resolved, options, runtimeToken);
+    } catch (err) {
+      raw?.close();
+      releasePdfiumRuntime(runtimeToken);
+      throw err;
+    }
   }
 
   /**
@@ -148,18 +165,35 @@ export class PdfiumLibrary extends OwnedHandle {
   }
 
   /**
-   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadCustomDocument` backed
-   * by an OS file descriptor), avoiding loading huge PDFs into memory.
+   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadDocument` on native C++ I/O,
+   * with automatic `FPDF_LoadCustomDocument` fallback for non-ASCII Windows paths), avoiding loading
+   * huge PDFs into RAM and eliminating per-read JS main-thread callbacks.
    */
   openFileStream(filePath: string, options: OpenDocumentOptions = {}): PdfDocument {
     this.assertOpen("openFileStream");
-    const source = createFileStreamSource(filePath);
-    try {
-      return this.openCustom(source, options);
-    } catch (err) {
-      source.close?.();
-      throw err;
+    const password = options.password ?? null;
+    const handle = this._raw.FPDF_LoadDocument(filePath, password);
+    if (handle) {
+      return new PdfDocument(this._raw, handle, null, this);
     }
+    const lastErr = Number(this._raw.FPDF_GetLastError());
+    // Upstream PDFium's FPDF_LoadDocument uses ANSI fopen on some Windows paths; fall back to Node fd streaming
+    // for existing non-ASCII paths on Windows.
+    if (
+      lastErr === FPDF_ERR_FILE &&
+      process.platform === "win32" &&
+      /[^\x00-\x7f]/.test(filePath) &&
+      fs.existsSync(filePath)
+    ) {
+      const source = createFileStreamSource(filePath);
+      try {
+        return this.openCustom(source, options);
+      } catch (err) {
+        source.close?.();
+        throw err;
+      }
+    }
+    throw createPdfiumError(lastErr, "FPDF_LoadDocument");
   }
 
   /**
@@ -189,8 +223,12 @@ export class PdfiumLibrary extends OwnedHandle {
   }
 
   protected release(): void {
-    this._raw.FPDF_DestroyLibrary();
-    this._pinned.clear();
-    this._raw.close();
+    try {
+      this._raw.FPDF_DestroyLibrary();
+      this._pinned.clear();
+      this._raw.close();
+    } finally {
+      releasePdfiumRuntime(this._runtimeToken);
+    }
   }
 }

@@ -8,12 +8,12 @@
 Typed, memory-safe **Google PDFium** bindings, dedicated-thread **Executor** API, and CLI for Node.js, powered by [`node-ctypes`](https://github.com/dmazzella/node-ctypes) and auto-generated from all 22 official Chromium PDFium C headers via [`@node-ctypes/ctypesgen`](https://github.com/dmazzella/node-ctypesgen).
 
 - **Full PDFium API surface (`@node-ctypes/pdfium/raw`)**: all **469+ C functions**, **429+ constants/macros**, and **51 structs/opaque handles** auto-generated from official `fpdf*.h` headers with full JSDoc — portable across Linux, macOS, and Windows via `c_ulong`/`c_long`/`c_size_t`.
-- **Single-thread `Executor` isolation (`AsyncPdfium`)**: PDFium is not thread-safe. `AsyncPdfium` pins all native initialization, streaming file reads (`threadSafeCallback`), rendering, text extraction, image extraction, signature inspection, editing, and `FPDF_SaveAsCopy` onto one persistent `node-ctypes` `Executor` worker thread — keeping the Node.js / Electron event loop completely responsive without `worker_threads` IPC copies.
+- **Single-thread `Executor` isolation (`AsyncPdfium`)**: PDFium is not thread-safe. `AsyncPdfium` enforces a single active runtime per process (`PDFIUM_ERR_RUNTIME_ACTIVE`) across sync/async and `worker_threads`, and pins initialization, native streaming reads, priority-scheduled rendering (`priority`), `AbortSignal` cancellation (`signal`), `maxPendingRenderBytes` backpressure, text extraction, image extraction, signature inspection, editing, and `FPDF_SaveAsCopy` onto one persistent `node-ctypes` `Executor` worker thread — keeping the Node.js / Electron event loop responsive without `worker_threads` IPC copies.
 - **Advanced rendering & AcroForm/PAdES signatures**: supports `dpi`/`scale`/`width`/`height`, `rotation`, margin `crop` across all 4 rotations, `colorScheme` (dark mode / high contrast via `FPDF_COLORSCHEME`), fluent `PdfMatrix` transforms, AcroForm & `/Subtype /Widget` signature appearances via `FPDF_FFLDraw` by default, cryptographic signature inspection (`doc.getSignatures()`), and visual signature widget discovery (`doc.getPageSignatureWidgets(pageIndex)`).
-- **Streaming random-access loading**: open huge PDFs without loading the entire file into RAM via `openFileStream(path)`, `openFile(path, { streaming: true })`, or `openCustom(source)` (`FPDF_LoadCustomDocument`), available in both Sync and Async runtimes.
+- **Streaming random-access loading**: open huge PDFs without loading the entire file into RAM via `openFileStream(path)` / `openFile(path, { streaming: true })` (native `FPDF_LoadDocument` eliminating JS `readSync` callbacks, with automatic `FPDF_LoadCustomDocument` fallback for non-ASCII Windows paths) or `openCustom(source)` (`FPDF_LoadCustomDocument`), available in both Sync and Async runtimes.
 - **Page objects, image extraction/embedding & document editing**: `PdfObject` and `PdfImage` (recursive Form XObject traversal, raw JPEG/JP2 & PNG extraction, `loadJpeg()`, `setBitmap()`, `PdfMatrix` transforms), attachment read/write (`getAttachments` / `addAttachment` / `deleteAttachment`), page mutators (`setRotation`, `setMediaBox`/`setCropBox`, `flatten`), `importPagesByIndex`, and N-up imposition (`importNPagesToOne`).
 - **Deterministic lifetime safety**: parent → child ownership tree (`PdfiumLibrary` → `PdfDocument` → `PdfPage` → `PdfTextPage` / `PdfObject`) with `Symbol.dispose` / `Symbol.asyncDispose` (`using` / `await using`), strong buffer/callback pinning, and structured `PdfiumError` exceptions on closed handles.
-- **Built-in CLI (`pdfium`) & zero extra runtime dependencies**: only `node-ctypes`. Includes a pure-Node PNG/PPM encoder (`bitmap.toPng()`, `bitmap.toPpm()`), a zero-dependency `bblanchon/pdfium-binaries` `.tgz` downloader, and a full `pdfium` CLI (`info`, `render`, `text`, `search`, `toc`, `signatures`, `extract-images`, `attachments`, `arrange`, `tile`, `download`).
+- **Built-in CLI (`pdfium`) & zero extra runtime dependencies**: only `node-ctypes`. Includes a pure-Node PNG/PPM encoder (`bitmap.toPng()`, non-blocking `await bitmap.toPngAsync()` / `encodePngAsync()`, `bitmap.toPpm()`), a zero-dependency `bblanchon/pdfium-binaries` `.tgz` downloader, and a full `pdfium` CLI (`info`, `render`, `text`, `search`, `toc`, `signatures`, `extract-images`, `attachments`, `arrange`, `tile`, `download`).
 - **Electron-ready**: verified in both default mode and mirror mode (`NODE_CTYPES_NO_EXTERNAL_BUFFERS=1`), with native `process.resourcesPath` and `.asar` → `.asar.unpacked` resolution.
 
 ## Quick Start
@@ -70,13 +70,15 @@ draft.saveToFile("out.pdf", { fileVersion: 17 });
 ```ts
 import { AsyncPdfium } from "@node-ctypes/pdfium";
 
-await using pdfium = await AsyncPdfium.create();
+await using pdfium = await AsyncPdfium.create({
+  maxPendingRenderBytes: 128 * 1024 * 1024,
+});
 await using doc = await pdfium.openFileStream("contract.pdf");
 
-// Safe concurrent calls — serialized on PDFium's single dedicated OS thread,
+// Safe concurrent calls — serialized by priority on PDFium's single dedicated OS thread,
 // never blocking the Node.js or Electron event loop.
 const [page0, darkPage0, text0, images0, signatures, widgets] = await Promise.all([
-  doc.renderPage(0, { dpi: 150 }), // renders AcroForm & signature appearances by default
+  doc.renderPage(0, { dpi: 150, priority: "high" }), // renders AcroForm & signature appearances by default
   doc.renderPage(0, {
     dpi: 150,
     background: 0xff111827,
@@ -93,7 +95,7 @@ const [page0, darkPage0, text0, images0, signatures, widgets] = await Promise.al
   doc.getPageSignatureWidgets(0),
 ]);
 
-const pngBytes = page0.toPng();
+const pngBytes = await page0.toPngAsync();
 await using tiled = await doc.importNPagesToOne({
   outputWidth: 842,
   outputHeight: 595,

@@ -399,7 +399,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         for (const pageIndex of pages) {
           using page = doc.getPage(pageIndex);
           const bmp = page.render(renderOpts);
-          const bytes = format === "ppm" ? bmp.toPpm() : bmp.toPng();
+          const bytes = format === "ppm" ? bmp.toPpm() : await bmp.toPngAsync();
           const fileName = `${prefix}${String(pageIndex + 1).padStart(pad, "0")}.${format}`;
           const dest = path.join(resolvedOut, fileName);
           fs.writeFileSync(dest, bytes);

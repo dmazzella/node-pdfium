@@ -20,6 +20,7 @@ import {
   FPDF_ANNOT_WIDGET,
   FPDF_COLORSCHEME,
   FPDF_CONSECUTIVE,
+  FPDF_ERR_FILE,
   FPDF_FILEWRITE,
   FPDF_FORMFIELD_SIGNATURE,
   FPDF_FORMFILLINFO,
@@ -56,13 +57,16 @@ import {
 } from "./binary.ts";
 import type { PdfBitmap, PdfBitmapFormat } from "./bitmap.ts";
 import {
+  createAbortedError,
   createArgumentError,
   createBinaryNotFoundError,
   createLifecycleError,
   createPdfiumError,
+  createQueueLimitError,
 } from "./errors.ts";
 import { createFileStreamSource, createManagedFileAccess } from "./file-access.ts";
 import { decodeUtf16LeZ, encodeUtf16LeZ } from "./lifetime.ts";
+import { acquirePdfiumRuntime, releasePdfiumRuntime } from "./runtime-guard.ts";
 import {
   ANNOT_SUBTYPE_NAMES,
   buildRenderFlags,
@@ -94,6 +98,7 @@ import type {
   PdfSignatureInfo,
   PdfSignatureWidgetInfo,
   PdfSize,
+  PdfTaskPriority,
   PdfTextSearchMatch,
   PdfTextSearchOptions,
   PdfiumInitOptions,
@@ -104,6 +109,32 @@ import type {
 export interface AsyncPdfiumOptions extends PdfiumInitOptions {
   /** Custom OS thread name for the dedicated `node-ctypes` `Executor` (default `"pdfium"`). */
   executorName?: string;
+  /**
+   * Optional cap on total uncompressed render bitmap bytes queued or in flight concurrently.
+   * Calls to `renderPage` that exceed this limit fail immediately with `PdfiumError`
+   * (`PDFIUM_ERR_QUEUE_LIMIT`).
+   */
+  maxPendingRenderBytes?: number;
+}
+
+interface RunExclusiveOptions {
+  readonly op?: string;
+  readonly priority?: PdfTaskPriority;
+  readonly signal?: AbortSignal;
+  readonly reserveBytes?: number;
+  readonly reserveBytesIsEstimate?: boolean;
+}
+
+interface QueuedRuntimeTask<T> {
+  readonly op: string;
+  readonly priority: PdfTaskPriority;
+  readonly signal?: AbortSignal;
+  reservedBytes: number;
+  readonly task: (adjustReservedBytes: (actualBytes: number) => void) => Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (err: unknown) => void;
+  removed: boolean;
+  onAbort?: () => void;
 }
 
 async function readUtf16Async(
@@ -148,20 +179,29 @@ async function readBinaryAsync(
 export class AsyncPdfDocument implements AsyncDisposable {
   private readonly _fn: ExecutorBindings;
   private readonly _handle: FPDF_DOCUMENT;
-  private readonly _runExclusive: <T>(task: () => Promise<T>) => Promise<T>;
+  private readonly _runExclusive: <T>(
+    task: (adjustReservedBytes: (actualBytes: number) => void) => Promise<T>,
+    options?: RunExclusiveOptions,
+  ) => Promise<T>;
   private readonly _onClose: (doc: AsyncPdfDocument) => void;
   private readonly _registerDoc: (handle: FPDF_DOCUMENT) => AsyncPdfDocument;
   // Retained strongly for the native lifetime of FPDF_LoadMemDocument64 / FPDF_FORMFILLINFO / FPDF_FILEACCESS
   private readonly _pinned = new Set<unknown>();
+  private readonly _pageSizes = new Map<number, PdfSize>();
   private readonly _onRelease?: () => void;
   private _formHandle: FPDF_FORMHANDLE | null = null;
+  private _closing = false;
   private _closed = false;
 
+  /** @internal */
   constructor(
     fn: ExecutorBindings,
     handle: FPDF_DOCUMENT,
     sourceBuffer: Buffer | null,
-    runExclusive: <T>(task: () => Promise<T>) => Promise<T>,
+    runExclusive: <T>(
+      task: (adjustReservedBytes: (actualBytes: number) => void) => Promise<T>,
+      options?: RunExclusiveOptions,
+    ) => Promise<T>,
     onClose: (doc: AsyncPdfDocument) => void,
     registerDoc: (handle: FPDF_DOCUMENT) => AsyncPdfDocument,
     pinnedExtra?: readonly unknown[],
@@ -190,17 +230,26 @@ export class AsyncPdfDocument implements AsyncDisposable {
   }
 
   private _assertOpen(op: string): void {
-    if (this._closed) {
+    if (this._closed || this._closing) {
       throw createLifecycleError("AsyncPdfDocument has already been closed", op);
     }
   }
 
-  private _runDocOp<T>(op: string, task: () => Promise<T>): Promise<T> {
+  private _runDocOp<T>(
+    op: string,
+    task: (adjustReservedBytes: (actualBytes: number) => void) => Promise<T>,
+    options?: Omit<RunExclusiveOptions, "op">,
+  ): Promise<T> {
     this._assertOpen(op);
-    return this._runExclusive(async () => {
-      this._assertOpen(op);
-      return task();
-    });
+    return this._runExclusive(
+      async (adjustReservedBytes) => {
+        if (this._closed) {
+          throw createLifecycleError("AsyncPdfDocument has already been closed", op);
+        }
+        return task(adjustReservedBytes);
+      },
+      { ...options, op },
+    );
   }
 
   /** Lazily initialize PDFium's form-fill environment once per document (caller must hold `_runExclusive`). */
@@ -266,7 +315,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
       if (!ok) {
         throw createArgumentError(`Invalid page index ${index} for getPageSize`, "getPageSize");
       }
-      return { width: size.width, height: size.height };
+      const dims = { width: size.width, height: size.height };
+      this._pageSizes.set(index, dims);
+      return dims;
     });
   }
 
@@ -733,18 +784,29 @@ export class AsyncPdfDocument implements AsyncDisposable {
 
   /**
    * Extract all embedded images on page `index` (recursing into Form XObjects up to `maxDepth`,
-   * default `2`) on PDFium's dedicated `Executor` thread.
+   * default `2`) on PDFium's dedicated `Executor` thread, encoding decoded bitmaps to PNG off
+   * both PDFium's queue and the Node.js event loop.
    */
   async extractPageImages(
     index: number,
     options: ExtractImageOptions = {},
   ): Promise<PdfExtractedImage[]> {
-    return this._runDocOp("extractPageImages", async () => {
+    type PendingExtracted =
+      | { readonly kind: "raw"; readonly item: PdfExtractedImage }
+      | {
+          readonly kind: "bitmap";
+          readonly index: number;
+          readonly bitmap: PdfBitmap;
+          readonly filters: readonly string[];
+          readonly bounds: PdfRect | null;
+        };
+
+    const collected = await this._runDocOp("extractPageImages", async () => {
       const page = await this._loadPageUnlocked(index, "extractPageImages");
       const maxDepth = options.maxDepth ?? 2;
       const preferRaw = options.preferRaw ?? true;
       const rendered = options.rendered ?? false;
-      const extracted: PdfExtractedImage[] = [];
+      const pending: PendingExtracted[] = [];
 
       const visit = async (obj: FPDF_PAGEOBJECT | null, depth: number): Promise<void> => {
         if (!obj) return;
@@ -783,14 +845,17 @@ export class AsyncPdfDocument implements AsyncDisposable {
                 this._fn.FPDFImageObj_GetImageDataRaw(obj, buf, len),
               );
               if (rawData.length > 0) {
-                extracted.push({
-                  index: extracted.length,
-                  format: singleFilter === "DCTDecode" ? "jpg" : "jp2",
-                  data: rawData,
-                  width: hasMeta ? meta.width : 0,
-                  height: hasMeta ? meta.height : 0,
-                  filters,
-                  bounds,
+                pending.push({
+                  kind: "raw",
+                  item: {
+                    index: pending.length,
+                    format: singleFilter === "DCTDecode" ? "jpg" : "jp2",
+                    data: rawData,
+                    width: hasMeta ? meta.width : 0,
+                    height: hasMeta ? meta.height : 0,
+                    filters,
+                    bounds,
+                  },
                 });
                 return;
               }
@@ -811,12 +876,10 @@ export class AsyncPdfDocument implements AsyncDisposable {
               const rawBytes = Buffer.allocUnsafe(stride * h);
               memmove(rawBytes, ptr, rawBytes.length);
               const decoded = decodeNativePdfiumBitmapBuffer(rawBytes, w, h, stride, fmt);
-              extracted.push({
-                index: extracted.length,
-                format: "png",
-                data: decoded.toPng(),
-                width: decoded.width,
-                height: decoded.height,
+              pending.push({
+                kind: "bitmap",
+                index: pending.length,
+                bitmap: decoded,
                 filters,
                 bounds,
               });
@@ -839,11 +902,29 @@ export class AsyncPdfDocument implements AsyncDisposable {
         for (let i = 0; i < count; i++) {
           await visit(await this._fn.FPDFPage_GetObject(page, i), 0);
         }
-        return extracted;
+        return pending;
       } finally {
         await this._fn.FPDF_ClosePage(page);
       }
     });
+
+    // Compress decoded bitmaps to PNG off PDFium's FIFO queue and off the main JS thread
+    return Promise.all(
+      collected.map(async (entry): Promise<PdfExtractedImage> => {
+        if (entry.kind === "raw") {
+          return entry.item;
+        }
+        return {
+          index: entry.index,
+          format: "png",
+          data: await entry.bitmap.toPngAsync(),
+          width: entry.bitmap.width,
+          height: entry.bitmap.height,
+          filters: entry.filters,
+          bounds: entry.bounds,
+        };
+      }),
+    );
   }
 
   /** Flatten annotations and form fields on page `index` into page contents. */
@@ -869,75 +950,133 @@ export class AsyncPdfDocument implements AsyncDisposable {
 
   /**
    * Render page `index` off the event loop on PDFium's dedicated `Executor` thread,
-   * returning a detached `PdfBitmap`. Supports `crop`, `colorScheme`, and `matrix`/`clipRect`.
+   * returning a detached `PdfBitmap`. Supports `crop`, `colorScheme`, `matrix`/`clipRect`,
+   * `priority`, and `signal` cancellation.
    */
   async renderPage(index: number, options: RenderPageOptions = {}): Promise<PdfBitmap> {
     if (options.colorScheme && options.matrix) {
       throw createArgumentError("colorScheme cannot be combined with a custom matrix", "renderPage");
     }
-    return this._runDocOp("renderPage", async () => {
-      const page = await this._fn.FPDF_LoadPage(this._handle, index);
-      if (!page) {
-        throw createPdfiumError(await this._fn.FPDF_GetLastError(), `FPDF_LoadPage(${index})`);
+    const format: PdfBitmapFormat = options.format ?? "RGBA";
+    const spec = pdfiumBitmapSpec(format);
+
+    const cachedSize = this._pageSizes.get(index);
+    const reserveBytesIsEstimate =
+      !cachedSize && !(options.width !== undefined && options.height !== undefined);
+    let reserveBytes = 0;
+    try {
+      const estGeom = computeRenderGeometry(
+        cachedSize?.width ?? 612,
+        cachedSize?.height ?? 792,
+        options,
+      );
+      const estBytes = estGeom.width * estGeom.height * spec.channels;
+      if (Number.isFinite(estBytes) && estBytes > 0) {
+        reserveBytes = estBytes;
       }
-      const pageW = await this._fn.FPDF_GetPageWidthF(page);
-      const pageH = await this._fn.FPDF_GetPageHeightF(page);
-      const format: PdfBitmapFormat = options.format ?? "RGBA";
-      const geom = computeRenderGeometry(pageW, pageH, options);
-      const { width, height, startX, startY, sizeX, sizeY, rotateCode } = geom;
-      const spec = pdfiumBitmapSpec(format);
-      let flags = buildRenderFlags(options);
-      if (spec.useReverseByteOrder) flags |= FPDF_REVERSE_BYTE_ORDER;
+    } catch {
+      // Invalid geometry options are reported deterministically inside renderPage() below
+    }
 
-      const shouldRenderForm = options.renderForm ?? (options.annotations ?? true);
-      const formRect = shouldRenderForm
-        ? options.matrix
-          ? extractAxisAlignedFormRect(options.matrix, options.clipRect, width, height, pageW, pageH)
-          : { startX, startY, sizeX, sizeY, rotateCode }
-        : null;
-
-      let formHandle: FPDF_FORMHANDLE | null = null;
-      try {
-        if (formRect) {
-          formHandle = await this._ensureFormHandleUnlocked();
-          if (formHandle) {
-            await this._fn.FORM_OnAfterLoadPage(page, formHandle);
-          }
+    return this._runDocOp(
+      "renderPage",
+      async (adjustReservedBytes) => {
+        if (options.signal?.aborted) {
+          throw createAbortedError("renderPage was aborted before execution", "renderPage");
         }
-
-        const bmp = await this._fn.FPDFBitmap_CreateEx(width, height, spec.fpdfFormat, null, 0);
-        if (!bmp) {
-          throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_CreateEx");
+        const page = await this._fn.FPDF_LoadPage(this._handle, index);
+        if (!page) {
+          throw createPdfiumError(await this._fn.FPDF_GetLastError(), `FPDF_LoadPage(${index})`);
         }
+        let formHandle: FPDF_FORMHANDLE | null = null;
         try {
-          const rawBg = options.background ?? 0xffffffff;
-          const fillBg = spec.useReverseByteOrder ? swapFillColorRB(rawBg) : rawBg >>> 0;
-          await this._fn.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(fillBg));
+          const pageW = await this._fn.FPDF_GetPageWidthF(page);
+          const pageH = await this._fn.FPDF_GetPageHeightF(page);
+          this._pageSizes.set(index, { width: pageW, height: pageH });
 
-          if (options.matrix) {
-            const m = new FS_MATRIX();
-            m.a = options.matrix.a;
-            m.b = options.matrix.b;
-            m.c = options.matrix.c;
-            m.d = options.matrix.d;
-            m.e = options.matrix.e;
-            m.f = options.matrix.f;
-            const clip = new FS_RECTF();
-            clip.left = options.clipRect?.left ?? 0;
-            clip.top = options.clipRect?.top ?? 0;
-            clip.right = options.clipRect?.right ?? width;
-            clip.bottom = options.clipRect?.bottom ?? height;
-            await this._fn.FPDF_RenderPageBitmapWithMatrix(bmp, page, byref(m), byref(clip), flags);
-          } else if (options.colorScheme) {
-            const cs = new FPDF_COLORSCHEME();
-            cs.path_fill_color = BigInt(options.colorScheme.pathFill >>> 0);
-            cs.path_stroke_color = BigInt(options.colorScheme.pathStroke >>> 0);
-            cs.text_fill_color = BigInt(options.colorScheme.textFill >>> 0);
-            cs.text_stroke_color = BigInt(options.colorScheme.textStroke >>> 0);
-            const pause = new IFSDK_PAUSE();
-            pause.version = 1;
-            try {
-              let status = await this._fn.FPDF_RenderPageBitmapWithColorScheme_Start(
+          const geom = computeRenderGeometry(pageW, pageH, options);
+          const { width, height, startX, startY, sizeX, sizeY, rotateCode } = geom;
+          adjustReservedBytes(width * height * spec.channels);
+
+          let flags = buildRenderFlags(options);
+          if (spec.useReverseByteOrder) flags |= FPDF_REVERSE_BYTE_ORDER;
+
+          const shouldRenderForm = options.renderForm ?? (options.annotations ?? true);
+          const formRect = shouldRenderForm
+            ? options.matrix
+              ? extractAxisAlignedFormRect(options.matrix, options.clipRect, width, height, pageW, pageH)
+              : { startX, startY, sizeX, sizeY, rotateCode }
+            : null;
+
+          if (formRect) {
+            formHandle = await this._ensureFormHandleUnlocked();
+            if (formHandle) {
+              await this._fn.FORM_OnAfterLoadPage(page, formHandle);
+            }
+          }
+
+          if (options.signal?.aborted) {
+            throw createAbortedError("renderPage was aborted before bitmap allocation", "renderPage");
+          }
+
+          const bmp = await this._fn.FPDFBitmap_CreateEx(width, height, spec.fpdfFormat, null, 0);
+          if (!bmp) {
+            throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_CreateEx");
+          }
+          try {
+            const rawBg = options.background ?? 0xffffffff;
+            const fillBg = spec.useReverseByteOrder ? swapFillColorRB(rawBg) : rawBg >>> 0;
+            await this._fn.FPDFBitmap_FillRect(bmp, 0, 0, width, height, BigInt(fillBg));
+
+            if (options.matrix) {
+              const m = new FS_MATRIX();
+              m.a = options.matrix.a;
+              m.b = options.matrix.b;
+              m.c = options.matrix.c;
+              m.d = options.matrix.d;
+              m.e = options.matrix.e;
+              m.f = options.matrix.f;
+              const clip = new FS_RECTF();
+              clip.left = options.clipRect?.left ?? 0;
+              clip.top = options.clipRect?.top ?? 0;
+              clip.right = options.clipRect?.right ?? width;
+              clip.bottom = options.clipRect?.bottom ?? height;
+              await this._fn.FPDF_RenderPageBitmapWithMatrix(bmp, page, byref(m), byref(clip), flags);
+            } else if (options.colorScheme) {
+              const cs = new FPDF_COLORSCHEME();
+              cs.path_fill_color = BigInt(options.colorScheme.pathFill >>> 0);
+              cs.path_stroke_color = BigInt(options.colorScheme.pathStroke >>> 0);
+              cs.text_fill_color = BigInt(options.colorScheme.textFill >>> 0);
+              cs.text_stroke_color = BigInt(options.colorScheme.textStroke >>> 0);
+              const pause = new IFSDK_PAUSE();
+              pause.version = 1;
+              try {
+                let status = await this._fn.FPDF_RenderPageBitmapWithColorScheme_Start(
+                  bmp,
+                  page,
+                  startX,
+                  startY,
+                  sizeX,
+                  sizeY,
+                  rotateCode,
+                  flags,
+                  byref(cs),
+                  byref(pause),
+                );
+                while (status === FPDF_RENDER_TOBECONTINUED) {
+                  status = await this._fn.FPDF_RenderPage_Continue(page, byref(pause));
+                }
+                if (status === FPDF_RENDER_FAILED) {
+                  throw createPdfiumError(
+                    await this._fn.FPDF_GetLastError(),
+                    "FPDF_RenderPageBitmapWithColorScheme_Start",
+                  );
+                }
+              } finally {
+                await this._fn.FPDF_RenderPage_Close(page);
+              }
+            } else {
+              await this._fn.FPDF_RenderPageBitmap(
                 bmp,
                 page,
                 startX,
@@ -946,64 +1085,50 @@ export class AsyncPdfDocument implements AsyncDisposable {
                 sizeY,
                 rotateCode,
                 flags,
-                byref(cs),
-                byref(pause),
               );
-              while (status === FPDF_RENDER_TOBECONTINUED) {
-                status = await this._fn.FPDF_RenderPage_Continue(page, byref(pause));
-              }
-              if (status === FPDF_RENDER_FAILED) {
-                throw createPdfiumError(
-                  await this._fn.FPDF_GetLastError(),
-                  "FPDF_RenderPageBitmapWithColorScheme_Start",
-                );
-              }
-            } finally {
-              await this._fn.FPDF_RenderPage_Close(page);
             }
-          } else {
-            await this._fn.FPDF_RenderPageBitmap(
-              bmp,
-              page,
-              startX,
-              startY,
-              sizeX,
-              sizeY,
-              rotateCode,
-              flags,
-            );
-          }
 
-          if (formHandle && formRect) {
-            await this._fn.FPDF_FFLDraw(
-              formHandle,
-              bmp,
-              page,
-              formRect.startX,
-              formRect.startY,
-              formRect.sizeX,
-              formRect.sizeY,
-              formRect.rotateCode,
-              flags,
-            );
-          }
+            if (formHandle && formRect) {
+              await this._fn.FPDF_FFLDraw(
+                formHandle,
+                bmp,
+                page,
+                formRect.startX,
+                formRect.startY,
+                formRect.sizeX,
+                formRect.sizeY,
+                formRect.rotateCode,
+                flags,
+              );
+            }
 
-          const stride = await this._fn.FPDFBitmap_GetStride(bmp);
-          const bufPtr = await this._fn.FPDFBitmap_GetBuffer(bmp);
-          if (!bufPtr) {
-            throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_GetBuffer");
+            if (options.signal?.aborted) {
+              throw createAbortedError("renderPage was aborted", "renderPage");
+            }
+
+            const stride = await this._fn.FPDFBitmap_GetStride(bmp);
+            const bufPtr = await this._fn.FPDFBitmap_GetBuffer(bmp);
+            if (!bufPtr) {
+              throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDFBitmap_GetBuffer");
+            }
+            return copyNativeBitmapPixels(bufPtr, width, height, stride, format, spec.swizzle, spec.channels);
+          } finally {
+            await this._fn.FPDFBitmap_Destroy(bmp);
           }
-          return copyNativeBitmapPixels(bufPtr, width, height, stride, format, spec.swizzle, spec.channels);
         } finally {
-          await this._fn.FPDFBitmap_Destroy(bmp);
+          if (formHandle) {
+            await this._fn.FORM_OnBeforeClosePage(page, formHandle);
+          }
+          await this._fn.FPDF_ClosePage(page);
         }
-      } finally {
-        if (formHandle) {
-          await this._fn.FORM_OnBeforeClosePage(page, formHandle);
-        }
-        await this._fn.FPDF_ClosePage(page);
-      }
-    });
+      },
+      {
+        priority: options.priority,
+        signal: options.signal,
+        reserveBytes,
+        reserveBytesIsEstimate,
+      },
+    );
   }
 
   /** Extract all text from page `index` on the dedicated `Executor` thread. */
@@ -1300,8 +1425,9 @@ export class AsyncPdfDocument implements AsyncDisposable {
   }
 
   async close(): Promise<void> {
-    if (this._closed) return;
-    await this._runExclusive(() => this._closeUnlocked());
+    if (this._closed || this._closing) return;
+    this._closing = true;
+    await this._runExclusive(() => this._closeUnlocked(), { op: "close", priority: "low" });
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -1321,38 +1447,171 @@ export class AsyncPdfium implements AsyncDisposable {
   private readonly _raw: LibraryBindings;
   private readonly _executor: Executor;
   private readonly _fn: ExecutorBindings;
+  private readonly _runtimeToken: symbol;
+  private readonly _maxPendingRenderBytes?: number;
   private readonly _docs = new Set<AsyncPdfDocument>();
   private readonly _pinned = new Set<unknown>();
-  // FIFO promise chain serializing multi-step native transactions on this PDFium runtime
-  private _opQueue: Promise<unknown> = Promise.resolve();
+  // Priority FIFO queues serializing multi-step native transactions on this PDFium runtime
+  private readonly _highQueue: QueuedRuntimeTask<unknown>[] = [];
+  private readonly _normalQueue: QueuedRuntimeTask<unknown>[] = [];
+  private readonly _lowQueue: QueuedRuntimeTask<unknown>[] = [];
+  private _running = false;
+  private _pendingRenderBytes = 0;
   readonly libraryPath: string | null;
   private _closed = false;
+  private _closePromise: Promise<void> | null = null;
 
   private constructor(
     raw: LibraryBindings,
     executor: Executor,
     fn: ExecutorBindings,
     libraryPath: string | null,
+    runtimeToken: symbol,
+    maxPendingRenderBytes?: number,
     pinnedExtra?: readonly unknown[],
   ) {
     this._raw = raw;
     this._executor = executor;
     this._fn = fn;
+    this._runtimeToken = runtimeToken;
+    this._maxPendingRenderBytes = maxPendingRenderBytes;
     this.libraryPath = libraryPath;
     if (pinnedExtra) {
       for (const item of pinnedExtra) this._pinned.add(item);
     }
   }
 
-  private readonly _runExclusive = <T>(task: () => Promise<T>): Promise<T> => {
-    const next = this._opQueue.then(task, task);
-    // Keep queue tail settled so one failing op never stalls subsequent operations
-    this._opQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+  private _bucketFor(priority: PdfTaskPriority): QueuedRuntimeTask<unknown>[] {
+    if (priority === "high") return this._highQueue;
+    if (priority === "low") return this._lowQueue;
+    return this._normalQueue;
+  }
+
+  private readonly _runExclusive = <T>(
+    task: (adjustReservedBytes: (actualBytes: number) => void) => Promise<T>,
+    options: RunExclusiveOptions = {},
+  ): Promise<T> => {
+    const op = options.op ?? "pdfiumOp";
+    const priority = options.priority ?? "normal";
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(createAbortedError(`${op} aborted before queueing`, op));
+    }
+
+    let reserveBytes = options.reserveBytes ?? 0;
+    if (
+      reserveBytes > 0 &&
+      this._maxPendingRenderBytes !== undefined &&
+      this._pendingRenderBytes + reserveBytes > this._maxPendingRenderBytes
+    ) {
+      if (options.reserveBytesIsEstimate && this._pendingRenderBytes === 0) {
+        // Uncached page size: let the idle queue measure true page dimensions first,
+        // then adjustReservedBytes(actualBytes) enforces maxPendingRenderBytes before allocation.
+        reserveBytes = this._maxPendingRenderBytes;
+      } else {
+        return Promise.reject(
+          createQueueLimitError(
+            `Pending PDFium render bitmap bytes (${this._pendingRenderBytes} + ${reserveBytes}) exceed maxPendingRenderBytes (${this._maxPendingRenderBytes})`,
+            op,
+          ),
+        );
+      }
+    }
+    this._pendingRenderBytes += reserveBytes;
+
+    return new Promise<T>((resolve, reject) => {
+      const entry: QueuedRuntimeTask<T> = {
+        op,
+        priority,
+        signal,
+        reservedBytes: reserveBytes,
+        task,
+        resolve,
+        reject,
+        removed: false,
+      };
+      const bucket = this._bucketFor(priority);
+      bucket.push(entry as QueuedRuntimeTask<unknown>);
+
+      if (signal) {
+        const onAbort = () => {
+          if (entry.removed) return;
+          entry.removed = true;
+          const idx = bucket.indexOf(entry as QueuedRuntimeTask<unknown>);
+          if (idx >= 0) {
+            bucket.splice(idx, 1);
+          }
+          if (entry.reservedBytes > 0) {
+            this._pendingRenderBytes -= entry.reservedBytes;
+            entry.reservedBytes = 0;
+          }
+          entry.reject(createAbortedError(`${op} aborted while queued`, op));
+        };
+        entry.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      void this._pumpQueue();
+    });
   };
+
+  private async _pumpQueue(): Promise<void> {
+    if (this._running) return;
+    this._running = true;
+    try {
+      while (true) {
+        const next =
+          this._highQueue.shift() ?? this._normalQueue.shift() ?? this._lowQueue.shift();
+        if (!next) break;
+        if (next.removed) continue;
+        next.removed = true;
+
+        if (next.signal && next.onAbort) {
+          next.signal.removeEventListener("abort", next.onAbort);
+          next.onAbort = undefined;
+        }
+        if (next.signal?.aborted) {
+          if (next.reservedBytes > 0) {
+            this._pendingRenderBytes -= next.reservedBytes;
+            next.reservedBytes = 0;
+          }
+          next.reject(createAbortedError(`${next.op} aborted before execution`, next.op));
+          continue;
+        }
+
+        const adjustReservedBytes = (actualBytes: number): void => {
+          if (actualBytes === next.reservedBytes) return;
+          const delta = actualBytes - next.reservedBytes;
+          if (
+            delta > 0 &&
+            this._maxPendingRenderBytes !== undefined &&
+            this._pendingRenderBytes + delta > this._maxPendingRenderBytes
+          ) {
+            throw createQueueLimitError(
+              `Render bitmap (${actualBytes} bytes) would exceed maxPendingRenderBytes (${this._maxPendingRenderBytes})`,
+              next.op,
+            );
+          }
+          this._pendingRenderBytes += delta;
+          next.reservedBytes = actualBytes;
+        };
+
+        try {
+          const result = await next.task(adjustReservedBytes);
+          next.resolve(result);
+        } catch (err) {
+          next.reject(err);
+        } finally {
+          if (next.reservedBytes > 0) {
+            this._pendingRenderBytes -= next.reservedBytes;
+            next.reservedBytes = 0;
+          }
+        }
+      }
+    } finally {
+      this._running = false;
+    }
+  }
 
   private readonly _registerDoc = (
     handle: FPDF_DOCUMENT,
@@ -1378,6 +1637,16 @@ export class AsyncPdfium implements AsyncDisposable {
     return this._closed;
   }
 
+  /** Number of operations currently waiting in the priority queue. */
+  get pendingCount(): number {
+    return this._highQueue.length + this._normalQueue.length + this._lowQueue.length;
+  }
+
+  /** Estimated/reserved uncompressed bitmap bytes currently queued or actively rendering. */
+  get pendingRenderBytes(): number {
+    return this._pendingRenderBytes;
+  }
+
   /** Escape hatch to the executor-bound raw PDFium functions (`raw.on(executor)`). */
   get rawAsync(): ExecutorBindings {
     this._assertOpen("rawAsync");
@@ -1391,7 +1660,7 @@ export class AsyncPdfium implements AsyncDisposable {
   }
 
   private _assertOpen(op: string): void {
-    if (this._closed) {
+    if (this._closed || this._closePromise !== null) {
       throw createLifecycleError("AsyncPdfium has already been closed", op);
     }
   }
@@ -1401,18 +1670,31 @@ export class AsyncPdfium implements AsyncDisposable {
    * initialize PDFium on that thread.
    */
   static async create(options: AsyncPdfiumOptions = {}): Promise<AsyncPdfium> {
+    if (
+      options.maxPendingRenderBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxPendingRenderBytes) || options.maxPendingRenderBytes <= 0)
+    ) {
+      throw createArgumentError(
+        `Invalid maxPendingRenderBytes: ${options.maxPendingRenderBytes} (must be a positive safe integer)`,
+        "AsyncPdfium.create",
+      );
+    }
     const resolved = resolvePdfiumLibraryPath(options);
     if (!resolved) {
       throw createBinaryNotFoundError(
         `Could not locate native PDFium library. Run "npx pdfium-download" (or call AsyncPdfium.createOrDownload()), set PDFIUM_LIBRARY_PATH, or pass { libraryPath }.`,
       );
     }
-    const raw = loadLibrary(resolved);
-    const executor = new Executor({ name: options.executorName ?? "pdfium" });
-    const fn = raw.on(executor);
+    const runtimeToken = acquirePdfiumRuntime("async", "AsyncPdfium.create");
+    let raw: LibraryBindings | undefined;
+    let executor: Executor | undefined;
 
     const pinnedExtra: unknown[] = [];
     try {
+      raw = loadLibrary(resolved);
+      executor = new Executor({ name: options.executorName ?? "pdfium" });
+      const fn = raw.on(executor);
+
       const config = new FPDF_LIBRARY_CONFIG();
       config.version = options.rendererType !== undefined ? 4 : 2;
       if (options.userFontPaths && options.userFontPaths.length > 0) {
@@ -1434,10 +1716,23 @@ export class AsyncPdfium implements AsyncDisposable {
         config.m_RendererType = options.rendererType;
       }
       await fn.FPDF_InitLibraryWithConfig(byref(config));
-      return new AsyncPdfium(raw, executor, fn, resolved, pinnedExtra);
+      return new AsyncPdfium(
+        raw,
+        executor,
+        fn,
+        resolved,
+        runtimeToken,
+        options.maxPendingRenderBytes,
+        pinnedExtra,
+      );
     } catch (err) {
-      executor.close();
-      raw.close();
+      try {
+        executor?.close();
+      } catch {
+        // Ignore teardown error on init failure
+      }
+      raw?.close();
+      releasePdfiumRuntime(runtimeToken);
       throw err;
     }
   }
@@ -1467,13 +1762,41 @@ export class AsyncPdfium implements AsyncDisposable {
         ? data
         : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     return this._runExclusive(async () => {
-      this._assertOpen("openDocument");
+      if (this._closed) {
+        throw createLifecycleError("AsyncPdfium has already been closed", "openDocument");
+      }
       const handle = await this._fn.FPDF_LoadMemDocument64(buf, buf.length, options.password ?? null);
       if (!handle) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_LoadMemDocument64");
       }
       return this._registerDoc(handle, buf);
+    }, { op: "openDocument" });
+  }
+
+  private async _openCustomUnlocked(
+    source: PdfCustomSource,
+    options: OpenDocumentOptions = {},
+  ): Promise<AsyncPdfDocument> {
+    const fileAccess = createManagedFileAccess(source, {
+      threadSafe: true,
+      operation: "openCustom",
     });
+    let handle: FPDF_DOCUMENT | null;
+    try {
+      handle = await this._fn.FPDF_LoadCustomDocument(
+        byref(fileAccess.struct),
+        options.password ?? null,
+      );
+    } catch (err) {
+      fileAccess.release();
+      throw err;
+    }
+    if (!handle) {
+      const err = createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_LoadCustomDocument");
+      fileAccess.release();
+      throw err;
+    }
+    return this._registerDoc(handle, null, [fileAccess.struct], () => fileAccess.release());
   }
 
   /**
@@ -1486,46 +1809,52 @@ export class AsyncPdfium implements AsyncDisposable {
   ): Promise<AsyncPdfDocument> {
     this._assertOpen("openCustom");
     return this._runExclusive(async () => {
-      this._assertOpen("openCustom");
-      const fileAccess = createManagedFileAccess(source, {
-        threadSafe: true,
-        operation: "openCustom",
-      });
-      let handle: FPDF_DOCUMENT | null;
-      try {
-        handle = await this._fn.FPDF_LoadCustomDocument(
-          byref(fileAccess.struct),
-          options.password ?? null,
-        );
-      } catch (err) {
-        fileAccess.release();
-        throw err;
+      if (this._closed) {
+        throw createLifecycleError("AsyncPdfium has already been closed", "openCustom");
       }
-      if (!handle) {
-        const err = createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_LoadCustomDocument");
-        fileAccess.release();
-        throw err;
-      }
-      return this._registerDoc(handle, null, [fileAccess.struct], () => fileAccess.release());
-    });
+      return this._openCustomUnlocked(source, options);
+    }, { op: "openCustom" });
   }
 
   /**
-   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadCustomDocument` backed
-   * by an OS file descriptor), avoiding loading huge PDFs into memory.
+   * Open a PDF file from disk in random-access streaming mode (`FPDF_LoadDocument` natively on
+   * PDFium's dedicated `Executor` thread, with `FPDF_LoadCustomDocument` fallback for non-ASCII
+   * Windows paths), avoiding loading huge PDFs into memory and eliminating JS read callbacks.
    */
   async openFileStream(
     filePath: string,
     options: OpenDocumentOptions = {},
   ): Promise<AsyncPdfDocument> {
     this._assertOpen("openFileStream");
-    const source = createFileStreamSource(filePath);
-    try {
-      return await this.openCustom(source, options);
-    } catch (err) {
-      source.close?.();
-      throw err;
-    }
+    return this._runExclusive(async () => {
+      if (this._closed) {
+        throw createLifecycleError("AsyncPdfium has already been closed", "openFileStream");
+      }
+      const password = options.password ?? null;
+      const handle = await this._fn.FPDF_LoadDocument(filePath, password);
+      if (handle) {
+        return this._registerDoc(handle, null);
+      }
+      const lastErr = Number(await this._fn.FPDF_GetLastError());
+      if (
+        lastErr === FPDF_ERR_FILE &&
+        process.platform === "win32" &&
+        /[^\x00-\x7f]/.test(filePath) &&
+        (await fs.access(filePath).then(
+          () => true,
+          () => false,
+        ))
+      ) {
+        const source = createFileStreamSource(filePath);
+        try {
+          return await this._openCustomUnlocked(source, options);
+        } catch (err) {
+          source.close?.();
+          throw err;
+        }
+      }
+      throw createPdfiumError(lastErr, "FPDF_LoadDocument");
+    }, { op: "openFileStream" });
   }
 
   /**
@@ -1543,37 +1872,46 @@ export class AsyncPdfium implements AsyncDisposable {
   async createDocument(): Promise<AsyncPdfDocument> {
     this._assertOpen("createDocument");
     return this._runExclusive(async () => {
-      this._assertOpen("createDocument");
+      if (this._closed) {
+        throw createLifecycleError("AsyncPdfium has already been closed", "createDocument");
+      }
       const handle = await this._fn.FPDF_CreateNewDocument();
       if (!handle) {
         throw createPdfiumError(await this._fn.FPDF_GetLastError(), "FPDF_CreateNewDocument");
       }
       return this._registerDoc(handle, null);
-    });
+    }, { op: "createDocument" });
   }
 
   async close(): Promise<void> {
-    if (this._closed) return;
-    await this._runExclusive(async () => {
-      if (this._closed) return;
-      const docs = [...this._docs].reverse();
-      this._docs.clear();
-      for (const doc of docs) {
-        try {
-          await doc._closeUnlocked();
-        } catch {
-          // Best-effort teardown of remaining documents
+    if (this._closePromise) {
+      return this._closePromise;
+    }
+    this._closePromise = this._runExclusive(
+      async () => {
+        if (this._closed) return;
+        const docs = [...this._docs].reverse();
+        this._docs.clear();
+        for (const doc of docs) {
+          try {
+            await doc._closeUnlocked();
+          } catch {
+            // Best-effort teardown of remaining documents
+          }
         }
-      }
-      this._closed = true;
-      try {
-        await this._fn.FPDF_DestroyLibrary();
-      } finally {
-        this._pinned.clear();
-        this._executor.close();
-        this._raw.close();
-      }
-    });
+        this._closed = true;
+        try {
+          await this._fn.FPDF_DestroyLibrary();
+        } finally {
+          this._pinned.clear();
+          this._executor.close();
+          this._raw.close();
+          releasePdfiumRuntime(this._runtimeToken);
+        }
+      },
+      { op: "close", priority: "low" },
+    );
+    return this._closePromise;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

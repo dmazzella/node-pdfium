@@ -1,9 +1,14 @@
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import type { ReadonlyMemoryView } from "node-ctypes";
 
 export type PixelSource = Uint8Array | ReadonlyMemoryView;
 
-// Precomputed IEEE 802.3 CRC-32 lookup table for PNG chunk checksums
+const deflateAsync = promisify(zlib.deflate);
+const nativeCrc32 = (zlib as unknown as { crc32?: (data: Uint8Array, value?: number) => number })
+  .crc32;
+
+// Fallback IEEE 802.3 CRC-32 lookup table when zlib.crc32 is unavailable
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
@@ -14,6 +19,13 @@ for (let n = 0; n < 256; n++) {
 }
 
 function crc32(parts: readonly Uint8Array[]): number {
+  if (typeof nativeCrc32 === "function") {
+    let c = 0;
+    for (const part of parts) {
+      c = nativeCrc32(part, c);
+    }
+    return c >>> 0;
+  }
   let c = 0xffffffff;
   for (const part of parts) {
     for (let i = 0; i < part.length; i++) {
@@ -40,16 +52,12 @@ export interface EncodePngOptions {
   compressionLevel?: number;
 }
 
-/**
- * Zero-dependency PNG encoder supporting Grayscale (1ch), RGB (3ch), and RGBA (4ch) buffers.
- */
-export function encodePng(
+function preparePngScanlines(
   pixels: Uint8Array,
   width: number,
   height: number,
-  channels: 1 | 3 | 4 = 4,
-  options: EncodePngOptions = {},
-): Buffer {
+  channels: 1 | 3 | 4,
+): { ihdr: Buffer; rawScanlines: Buffer } {
   if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
     throw new RangeError(`Invalid PNG dimensions: ${width}x${height}`);
   }
@@ -82,17 +90,50 @@ export function encodePng(
     const srcStart = y * rowBytes;
     srcBuf.copy(rawScanlines, dstOffset + 1, srcStart, srcStart + rowBytes);
   }
+  return { ihdr, rawScanlines };
+}
 
-  const compressed = zlib.deflateSync(rawScanlines, {
-    level: options.compressionLevel ?? zlib.constants.Z_DEFAULT_COMPRESSION,
-  });
-
+function assemblePngChunks(ihdr: Buffer, compressed: Buffer): Buffer {
   return Buffer.concat([
     PNG_SIGNATURE,
     makePngChunk("IHDR", ihdr),
     makePngChunk("IDAT", compressed),
     makePngChunk("IEND", Buffer.alloc(0)),
   ]);
+}
+
+/**
+ * Zero-dependency synchronous PNG encoder supporting Grayscale (1ch), RGB (3ch), and RGBA (4ch) buffers.
+ */
+export function encodePng(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  channels: 1 | 3 | 4 = 4,
+  options: EncodePngOptions = {},
+): Buffer {
+  const { ihdr, rawScanlines } = preparePngScanlines(pixels, width, height, channels);
+  const compressed = zlib.deflateSync(rawScanlines, {
+    level: options.compressionLevel ?? zlib.constants.Z_DEFAULT_COMPRESSION,
+  });
+  return assemblePngChunks(ihdr, compressed);
+}
+
+/**
+ * Non-blocking PNG encoder offloading `zlib.deflate` compression onto Node.js's libuv threadpool.
+ */
+export async function encodePngAsync(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  channels: 1 | 3 | 4 = 4,
+  options: EncodePngOptions = {},
+): Promise<Buffer> {
+  const { ihdr, rawScanlines } = preparePngScanlines(pixels, width, height, channels);
+  const compressed = await deflateAsync(rawScanlines, {
+    level: options.compressionLevel ?? zlib.constants.Z_DEFAULT_COMPRESSION,
+  });
+  return assemblePngChunks(ihdr, compressed);
 }
 
 function toUint8Array(src: PixelSource): Uint8Array {

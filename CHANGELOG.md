@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Process-wide single-runtime guard (`PDFIUM_ERR_RUNTIME_ACTIVE`, code `-4`)**:
+  - Enforces one active PDFium runtime per OS process across `PdfiumLibrary.init()`, `AsyncPdfium.create()`, multiple JS realms, and `worker_threads` (coordinated via `SharedArrayBuffer` and PID lockfile fallback).
+- **Non-blocking PNG encoding (`toPngAsync()` / `encodePngAsync()`)**:
+  - Added `PdfBitmap.toPngAsync()` and `encodePngAsync()` offloading `zlib.deflate` compression onto Node.js's libuv threadpool, plus native `zlib.crc32` fast path when available.
+- **Priority scheduling, cancellation & render-queue backpressure**:
+  - Added `PdfTaskPriority` (`"high" | "normal" | "low"`) and `RenderPageOptions.priority` for `AsyncPdfium` priority-FIFO scheduling.
+  - Added `AbortSignal` support (`RenderPageOptions.signal`) to cancel queued or in-flight renders cleanly with `PDFIUM_ERR_ABORTED` (`-5`).
+  - Added `AsyncPdfiumOptions.maxPendingRenderBytes` (`PDFIUM_ERR_QUEUE_LIMIT`, `-6`) along with `AsyncPdfium.pendingCount` and `AsyncPdfium.pendingRenderBytes` getters.
+
+### Changed
+- **Native disk streaming in `openFileStream()` / `openFile(path, { streaming: true })`**:
+  - Both `PdfiumLibrary` and `AsyncPdfium` now open disk files natively via `FPDF_LoadDocument` on native C++ I/O / PDFium's dedicated `Executor` thread, eliminating per-read JS `fs.readSync` callbacks while retaining an automatic `FPDF_LoadCustomDocument` fallback for non-ASCII paths on Windows.
+- **Off-queue PNG compression**:
+  - `AsyncPdfDocument.extractPageImages()` (`preferRaw: false`) and the `pdfium render` CLI now encode PNGs via `toPngAsync()`, keeping PDFium's FIFO queue and the main event loop free.
+
+### Fixed
+- `AsyncPdfDocument.renderPage()` now closes loaded `FPDF_PAGE` handles in `try/finally` even when option validation fails (`dpi <= 0`, negative `crop`, etc.).
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -138,7 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit tests, live integration tests (default and Electron-safe mirror mode),
   user guides, and cross-platform CI (Ubuntu, macOS, Windows).
 
-[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dmazzella/node-pdfium/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dmazzella/node-pdfium/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dmazzella/node-pdfium/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/dmazzella/node-pdfium/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dmazzella/node-pdfium/compare/v0.1.0...v0.1.1

@@ -22,6 +22,9 @@ export const PDFIUM_ERROR_NAMES: Readonly<Record<number, string>> = Object.freez
   [-1]: "PDFIUM_ERR_LIFECYCLE",
   [-2]: "PDFIUM_ERR_BINARY_NOT_FOUND",
   [-3]: "PDFIUM_ERR_ARGUMENT",
+  [-4]: "PDFIUM_ERR_RUNTIME_ACTIVE",
+  [-5]: "PDFIUM_ERR_ABORTED",
+  [-6]: "PDFIUM_ERR_QUEUE_LIMIT",
 });
 
 const PDFIUM_ERROR_DESCRIPTIONS: Readonly<Record<number, string>> = Object.freeze({
@@ -76,4 +79,19 @@ export function createBinaryNotFoundError(message: string): PdfiumError {
 
 export function createArgumentError(message: string, operation?: string): PdfiumError {
   return new PdfiumError(message, -3, operation);
+}
+
+export function createRuntimeActiveError(message: string, operation?: string): PdfiumError {
+  return new PdfiumError(message, -4, operation);
+}
+
+export function createAbortedError(
+  message = "PDFium operation was aborted",
+  operation?: string,
+): PdfiumError {
+  return new PdfiumError(message, -5, operation);
+}
+
+export function createQueueLimitError(message: string, operation?: string): PdfiumError {
+  return new PdfiumError(message, -6, operation);
 }
